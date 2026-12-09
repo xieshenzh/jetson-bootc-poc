@@ -1,0 +1,24 @@
+header:
+  version: 16
+
+distro: nodistro
+
+# Core revisions from OE4T/tegra-demo-distro at a644a900e6e1de4819b9b235888f410d534d53c5.
+repos:
+  bitbake:
+    url: https://github.com/openembedded/bitbake.git
+    branch: '2.18'
+    commit: 6e260eb6ab1631607ea414d9ff8ede1155faa5d9
+    layers: {}
+  openembedded-core:
+    url: https://github.com/openembedded/openembedded-core.git
+    branch: wrynose
+    commit: 16a03ed6c2db2fa1d7edac4f288a74958a00eb9f
+    layers:
+      meta:
+
+local_conf_header:
+  distro: |
+    INIT_MANAGER = "systemd"
+    DISTRO_FEATURES:append = " usrmerge"
+    INHERIT += "rm_work"

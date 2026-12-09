@@ -1,0 +1,21 @@
+header:
+  version: 16
+  includes:
+    - kas/wrynose.yml
+    - kas/bootc-common.yml
+
+machine: jetson-orin-nano-devkit-nvme
+
+repos:
+  meta-tegra:
+    url: https://github.com/OE4T/meta-tegra.git
+    branch: wrynose
+    commit: d0d54a8a9620bb1ad3a1d5b53d6e26bb81871689
+
+local_conf_header:
+  jetson_bootc: |
+    CHUNKED_BOOTC_VERSION_ID = "6.0"
+    IMAGE_FSTYPES:remove = "tegraflash-tar.zst"
+    UBOOT_EXTLINUX = "0"
+    TEGRA_INITRAMFS_FSTYPES = ""
+    IMAGE_INSTALL:append:pn-generic-chunked-bootc-image = " cuda-cudart cuda-driver cudnn tensorrt"
