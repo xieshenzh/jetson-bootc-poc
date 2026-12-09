@@ -1,0 +1,16 @@
+header:
+  version: 16
+  includes:
+    - kas/orin-nano-bsp.yml
+    - kas/bootc.yml
+
+machine: jetson-orin-nano-devkit
+target: generic-chunked-bootc-image
+
+local_conf_header:
+  jetson_bootc: |
+    # The OCI artifact needs a separate installer. Keep the normal Tegra
+    # flash bundle confined to the BSP baseline configuration.
+    IMAGE_FSTYPES:remove = "tegraflash"
+    UBOOT_EXTLINUX = "0"
+    TEGRA_INITRAMFS_FSTYPES = ""

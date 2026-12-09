@@ -1,0 +1,16 @@
+header:
+  version: 16
+
+repos:
+  project:
+    layers:
+      meta-chunked-bootc:
+
+target: generic-chunked-bootc-image
+
+local_conf_header:
+  bootc: |
+    INITRAMFS_IMAGE = "initramfs-generic-bootc"
+    INITRAMFS_FSTYPES = "cpio.gz"
+    CHUNKED_BOOTC_VERSION_ID ?= "5.0"
+    HOSTTOOLS += "buildah chunkah ostree ostree-encap skopeo"

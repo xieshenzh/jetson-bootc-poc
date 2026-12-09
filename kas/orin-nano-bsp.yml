@@ -1,0 +1,13 @@
+header:
+  version: 16
+  includes:
+    - kas/scarthgap.yml
+
+machine: jetson-orin-nano-devkit
+target: core-image-minimal
+
+repos:
+  meta-tegra:
+    url: https://github.com/OE4T/meta-tegra.git
+    branch: scarthgap
+    commit: 65cb2400467d27acd1860b551924d40fbfe19f8a

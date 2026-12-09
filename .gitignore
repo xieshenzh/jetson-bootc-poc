@@ -1,0 +1,9 @@
+/build*/
+/.kas*/
+/poky/
+/meta-tegra/
+/downloads/
+/sstate-cache/
+/artifacts/
+/graphify-out/
+__pycache__/

@@ -1,0 +1,5 @@
+header:
+  version: 16
+  includes:
+    - kas/scarthgap.yml
+    - kas/bootc-common.yml

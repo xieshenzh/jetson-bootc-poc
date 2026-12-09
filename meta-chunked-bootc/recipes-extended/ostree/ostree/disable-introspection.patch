@@ -1,0 +1,23 @@
+Subject: [PATCH] Do not probe for unused GObject introspection
+
+The bootc image uses the OSTree C library and CLI without GObject
+introspection. Configure only recognizes --disable-introspection when the
+optional GOBJECT_INTROSPECTION_CHECK macro is available. Skip the probe
+unconditionally so the build does not depend on which macros the sysroot
+provides.
+
+Upstream-Status: Inappropriate [bootc image build policy]
+
+--- a/configure.ac
++++ b/configure.ac
+@@ -261,9 +261,7 @@
+   REQUIRES_PRIVATE="${REQUIRES_PRIVATE} ${SOUP3_DEPENDENCY}"
+ ], [fetcher_backend=none])
+ 
+-m4_ifdef([GOBJECT_INTROSPECTION_CHECK], [
+-  GOBJECT_INTROSPECTION_CHECK([1.51.5])
+-])
++found_introspection=no
+ AM_CONDITIONAL(BUILDOPT_INTROSPECTION, test "x$found_introspection" = xyes)
+ 
+ LIBGPGME_DEPENDENCY="1.8.0"
