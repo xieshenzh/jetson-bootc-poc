@@ -1,0 +1,43 @@
+diff --git a/orin/Containerfile b/orin/Containerfile
+--- a/orin/Containerfile
++++ b/orin/Containerfile
+@@ -104,6 +104,16 @@
+     touch /opt/nvidia/l4t-packages/.nv-l4t-disable-boot-fw-update-in-preinstall
+ 
+ ARG KERNEL_RELEASE=6.8.0-1036-nvidia-tegra
++ARG L4T_VERSION=39.2.1-20260806224157
++ARG JETPACK_VERSION=7.2.1-b49
++
++# The r39.2 repositories also serve newer point releases.
++RUN printf 'Package: nvidia-l4t-*\nPin: version %s\nPin-Priority: 1001\n\nPackage: nvidia-l4t-*\nPin: version *\nPin-Priority: -1\n' \
++        "$L4T_VERSION" > /etc/apt/preferences.d/jetson-l4t && \
++    printf 'Package: tensorrt-libs libnvinfer* libnvonnxparsers*\nPin: version 10.16.2.10-1+cuda13.2\nPin-Priority: 1001\n\nPackage: libcudnn9-cuda-13\nPin: version 9.20.0.46-1\nPin-Priority: 1001\n' \
++        > /etc/apt/preferences.d/jetson-inference
++
+ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+     --mount=type=cache,target=/var/lib/apt,sharing=locked \
+     apt-get update && apt-get install --no-install-recommends -y \
+@@ -124,6 +134,10 @@
+     linux-modules-extra-${KERNEL_RELEASE} \
+     linux-modules-tegra-igpu-nvgpu-jetson-${KERNEL_RELEASE} \
+     linux-modules-tegra-oot-jetson-${KERNEL_RELEASE} \
++    cuda-cudart-13-2=13.2.86-1 \
++    nvidia-cudnn=${JETPACK_VERSION} \
++    nvidia-tensorrt=${JETPACK_VERSION} \
+     nvidia-l4t-3d-core \
+     nvidia-l4t-bootloader \
+     nvidia-l4t-camera \
+@@ -213,12 +227,10 @@
+ # Create home directories on first login.
+ RUN pam-auth-update --enable mkhomedir
+ 
+-# The base image's ubuntu user, with password ubuntu and passwordless sudo.
+-RUN echo 'ubuntu:ubuntu' | chpasswd && \
+-    echo "ubuntu ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/ubuntu && \
+-    chmod 440 /etc/sudoers.d/ubuntu
++# The reference image ships a default login. Leave accounts locked until
++# deployment provisions access for the target environment.
++RUN passwd -l ubuntu
+ 
+ LABEL containers.bootc=1
+ CMD ["/sbin/init"]

@@ -1,0 +1,84 @@
+diff --git a/orin/Containerfile b/orin/Containerfile
+--- a/orin/Containerfile
++++ b/orin/Containerfile
+@@ -85,7 +85,7 @@
+-FROM ${UBUNTU_IMAGE} AS image
++FROM vendor-rootfs AS image
+ 
+ ENV DEBIAN_FRONTEND=noninteractive
+@@ -93,14 +93,8 @@
+-# Create every user and group with the UID and GID the sysusers lock file fixes
+-# before any package can allocate a different one.
+-COPY --from=system-files /system_files/usr/lib/sysusers.d/ /usr/lib/sysusers.d/
+-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+-    apt-get update && apt-get install --no-install-recommends -y \
+-    ca-certificates \
+-    systemd && \
+-    systemd-sysusers
++# The vendor rootfs already has accounts and the matching BSP packages.
++RUN rm -f /etc/apt/sources.list.d/nvidia-l4t-apt-source.list
+ 
+ # NVIDIA Jetson repos for JetPack 7.2 (Jetson Linux r39.2). 'som' serves the Orin
+@@ -122,44 +116,31 @@
++# The stock BSP kernel has neither EROFS nor fs-verity. Use the same
++# composefs-capable Orin Tegra kernel and matching modules as the direct build.
+ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+     --mount=type=cache,target=/var/lib/apt,sharing=locked \
+-    apt-get update && apt-get install --no-install-recommends -y \
++    stock_kernel=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n' | \
++        awk '$1 == "installed" && $2 ~ /^nvidia-l4t-(kernel($|-)|display-kernel$|initrd$)/ {print $2 "-"}') && \
++    test -n "$stock_kernel" && \
++    apt-get update && apt-get install --purge --no-install-recommends -y \
++    $stock_kernel \
+     avahi-daemon \
+@@ -133,33 +127,14 @@
+     libnss-mdns \
+     libnss-systemd \
+     linux-image-${KERNEL_RELEASE} \
+     linux-modules-extra-${KERNEL_RELEASE} \
+     linux-modules-tegra-igpu-nvgpu-jetson-${KERNEL_RELEASE} \
+     linux-modules-tegra-oot-jetson-${KERNEL_RELEASE} \
+     cuda-cudart-13-2=13.2.86-1 \
+     nvidia-cudnn=${JETPACK_VERSION} \
+     nvidia-tensorrt=${JETPACK_VERSION} \
+-    nvidia-l4t-3d-core \
+-    nvidia-l4t-bootloader \
+-    nvidia-l4t-camera \
+-    nvidia-l4t-core \
+-    nvidia-l4t-cuda-nvgpu \
+-    nvidia-l4t-firmware \
+-    nvidia-l4t-firmware-nvgpu \
+-    nvidia-l4t-gbm \
+-    nvidia-l4t-gstreamer \
+-    nvidia-l4t-init \
+-    nvidia-l4t-multimedia \
+-    nvidia-l4t-multimedia-utils \
+-    nvidia-l4t-nvfancontrol \
+-    nvidia-l4t-nvml \
+-    nvidia-l4t-nvpmodel \
+-    nvidia-l4t-nvsci \
+-    nvidia-l4t-pva \
+-    nvidia-l4t-tools \
+     openssh-server \
+@@ -227,7 +206,13 @@
+-# The reference image ships a default login. Leave accounts locked until
+-# deployment provisions access for the target environment.
+-RUN passwd -l ubuntu
++# OEM first boot cannot create users in the immutable account files. Keep
++# the vendor's desktop packages but boot headless and provision access separately.
++RUN systemctl set-default multi-user.target && \
++    if ! getent passwd ubuntu >/dev/null; then \
++        useradd --no-create-home --shell /bin/bash ubuntu; \
++    fi && \
++    passwd -l ubuntu && \
++    systemd-sysusers
+ 
+ LABEL containers.bootc=1
+@@ -265,6 +250,6 @@
+     org.opencontainers.image.revision="${REVISION}" \
+-    org.opencontainers.image.licenses="MIT" \
+-    org.opencontainers.image.title="bootc-jetson Orin" \
+-    org.opencontainers.image.description="bootc image for NVIDIA Jetson Orin on JetPack 7.2."
++    org.opencontainers.image.title="bootc-jetson Orin (NVIDIA sample rootfs)" \
++    org.opencontainers.image.description="bootc image from the NVIDIA R39.2.1 sample rootfs, BSP userspace, and a composefs-capable Tegra kernel."
