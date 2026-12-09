@@ -1,0 +1,100 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: jetson-bootc-on-builder
+  labels:
+    app.kubernetes.io/part-of: jetson-bootc-poc
+spec:
+  params:
+    - name: ssh-image
+      description: Container image with bash and OpenSSH client
+    - name: builder
+      description: SSH destination in user@hostname form
+    - name: checkout
+      description: Absolute path to the PoC checkout on the builder
+    - name: operation
+    - name: run-id
+  workspaces:
+    - name: builder-ssh
+      readOnly: true
+  steps:
+    - name: run
+      image: $(params.ssh-image)
+      env:
+        - name: BUILDER
+          value: $(params.builder)
+        - name: CHECKOUT
+          value: $(params.checkout)
+        - name: OPERATION
+          value: $(params.operation)
+        - name: RUN_ID
+          value: $(params.run-id)
+        - name: SSH_WORKSPACE
+          value: $(workspaces.builder-ssh.path)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        [[ $BUILDER =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+        [[ $CHECKOUT =~ ^(/[a-zA-Z0-9_.-]+)+$ ]]
+        [[ $OPERATION == yocto-build || $OPERATION == yocto-vm-lifecycle ]]
+        [[ $RUN_ID =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]
+        umask 077
+        key_dir=$(mktemp -d)
+        trap 'rm -f "$key_dir/id_ed25519"; rmdir "$key_dir"' EXIT
+        cp "$SSH_WORKSPACE/id_ed25519" "$key_dir/id_ed25519"
+        ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+          -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+          -o "UserKnownHostsFile=$SSH_WORKSPACE/known_hosts" -i "$key_dir/id_ed25519" \
+          "$BUILDER" bash "$CHECKOUT/tekton/run-on-builder.sh" "$OPERATION" "$RUN_ID"
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: jetson-bootc-poc
+  labels:
+    app.kubernetes.io/part-of: jetson-bootc-poc
+spec:
+  params:
+    - name: ssh-image
+    - name: builder
+    - name: checkout
+  workspaces:
+    - name: builder-ssh
+  tasks:
+    - name: build-jetpack-yocto
+      taskRef:
+        name: jetson-bootc-on-builder
+      timeout: 12h
+      params:
+        - name: ssh-image
+          value: $(params.ssh-image)
+        - name: builder
+          value: $(params.builder)
+        - name: checkout
+          value: $(params.checkout)
+        - name: operation
+          value: yocto-build
+        - name: run-id
+          value: $(context.pipelineRun.uid)
+      workspaces:
+        - name: builder-ssh
+          workspace: builder-ssh
+    - name: install-upgrade-rollback-yocto
+      runAfter: [build-jetpack-yocto]
+      taskRef:
+        name: jetson-bootc-on-builder
+      timeout: 12h
+      params:
+        - name: ssh-image
+          value: $(params.ssh-image)
+        - name: builder
+          value: $(params.builder)
+        - name: checkout
+          value: $(params.checkout)
+        - name: operation
+          value: yocto-vm-lifecycle
+        - name: run-id
+          value: $(context.pipelineRun.uid)
+      workspaces:
+        - name: builder-ssh
+          workspace: builder-ssh
