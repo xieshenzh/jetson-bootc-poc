@@ -1,0 +1,278 @@
+# Jetson bootc PoC
+
+Evaluate bootc as the OS update mechanism for NVIDIA Jetson. The direct build
+uses Ubuntu-based Jetson Linux 39.2.1. The existing Yocto build uses Poky
+userspace and the NVIDIA BSP through
+[OE4T `meta-tegra`](https://github.com/OE4T/meta-tegra).
+
+## Direct build: JetPack 7.2.1
+
+`direct-build/` builds bootc OCI images without Yocto. The Orin build applies
+the pinned [bootc-jetson](https://github.com/yeetypete/bootc-jetson) reference
+recipe to Ubuntu 24.04 ARM64, installs the Orin Linux kernel and signed NVIDIA
+R39.2.1 packages, and adds CUDA runtime, cuDNN, and TensorRT. This path assembles
+Jetson Linux from its package repositories; it does not import the sample
+rootfs tarball. The build produces a sealed EFI kernel image, an OCI layout, a
+digest, and the installed Debian package manifest. OCI artifacts stay local.
+
+The direct Orin build produced a 3.8 GiB OCI layout at manifest digest
+`sha256:401eb0a79dee917bd5dc72c026f900f08da42f98a86b93c6ad99ea09c5eeae3c`.
+The OCI config and all 129 layer digests were independently verified.
+`bootc container lint` passed 14 checks and skipped one. The package manifest
+contains the NVIDIA Tegra kernel and modules, L4T R39.2.1, CUDA 13.2, cuDNN
+9.20, and TensorRT 10.16. The sealed ARM64 EFI kernel is unsigned.
+
+On ARM64 Linux with Podman and Git, run the following from this checkout. Use
+new output directories on a Linux filesystem, with space for the intermediate
+images and the OCI layouts. On macOS, run inside the ARM64 Linux build VM.
+
+```sh
+bash direct-build/build-image.sh "$HOME/jetson-bootc-orin"
+```
+
+### Build from NVIDIA's published sample root filesystem
+
+Download the R39.2.1 **Sample Root Filesystem** and **Driver Package (BSP)**
+from the [JetPack 7.2.1 release page](https://developer.nvidia.com/embedded/jetpack/downloads/archive-7.2.1).
+On an ARM64 Linux builder, use the same Podman storage for both commands below.
+The preparation script checks NVIDIA's published hashes and runs
+`apply_binaries.sh` in a disposable Ubuntu build container. The second command
+builds the experimental ComposeFS image. It retains NVIDIA's BSP userspace
+but substitutes the same Canonical Orin Tegra kernel as the package-based
+build. The stock R39.2.1 BSP kernel disables EROFS and fs-verity. A bootc build
+that preserves the original JetPack components would use the plain OSTree
+backend and keep NVIDIA's stock kernel and matching modules. That variant has
+not been built or tested.
+
+```sh
+mkdir -m 700 "$HOME/jetson-vendor-prep"
+sudo bash direct-build/prepare-vendor-rootfs.sh \
+    /path/to/Tegra_Linux_Sample-Root-Filesystem_R39.2.1_aarch64.tbz2 \
+    /path/to/Jetson_Linux_R39.2.1_aarch64.tbz2 \
+    "$HOME/jetson-vendor-prep" localhost/jetson-bootc-poc-orin-vendor-base:7.2.1
+sudo bash direct-build/build-image.sh "$HOME/jetson-bootc-orin-vendor" orin-vendor \
+    localhost/jetson-bootc-poc-orin-vendor-base:7.2.1
+```
+
+This variant retains the desktop packages from the NVIDIA sample and sets
+the multi-user target as its default. Provision login access separately for deployment.
+The verified sample-rootfs build produced a 6.0 GiB OCI layout at manifest
+digest `sha256:f473e811c52a23f8155825898ecef7c62dd5860a1176bffd04a4a0cda0f7902c`.
+The ARM64 config and all 129 layer digests matched. Bootc lint passed 14 checks
+and skipped one. The image retains Ubuntu Desktop and the R39.2.1 release
+marker, includes CUDA 13.2, cuDNN 9.20 and TensorRT 10.16, and carries an unsigned
+UKI with kernel `6.8.0-1036-nvidia-tegra`.
+
+`bootc install to-disk` installed this OCI with the ComposeFS backend onto a
+blank 24 GiB disk and installed systemd-boot. QEMU `virt-10.1` booted that disk
+as NVMe and selected the installed UKI. The diagnostic boot used the QEMU
+device tree (`acpi=off`) and overrode the boot entry with `console=ttyAMA0,115200`,
+`earlycon=pl011,0x09000000`, and `nokaslr`, keeping the ComposeFS arguments.
+The installed Tegra kernel found the emulated NVMe device, mounted the EROFS
+ComposeFS root, and switched into Ubuntu 24.04.4 userspace. The longer probe
+did not reach the multi-user target or a login prompt before its timeout:
+NVIDIA's OP-TEE service failed, and the serial gettys timed out waiting for
+their devices. The OCI retains the original Jetson kernel command line.
+
+### ARM64 VM lifecycle
+
+The companion VM target uses the same Ubuntu and bootc build stages and a
+generic ARM64 kernel. It exercises bootc on a disposable QEMU disk; Orin
+firmware, CUDA execution, and other board hardware still require an Orin.
+For the VM test, also install `skopeo`, Python 3, and ARM64 QEMU/UEFI firmware. The
+test uses `sudo` for loopback disk installation and binds a disposable registry
+and SSH port to loopback (5500 and 5522). `AARCH64_EFI_DIR` overrides the default
+Fedora firmware directory (`/usr/share/edk2/aarch64`).
+
+```sh
+ssh-keygen -t ed25519 -N '' -f "$HOME/jetson-poc-vm-key"
+bash direct-build/build-image.sh "$HOME/jetson-poc-a" vm "$HOME/jetson-poc-vm-key.pub" a
+bash direct-build/build-image.sh "$HOME/jetson-poc-b" vm "$HOME/jetson-poc-vm-key.pub" b
+bash direct-build/test-vm.sh "$HOME/jetson-poc-a" "$HOME/jetson-poc-b" \
+    "$HOME/jetson-poc-vm-key" "$HOME/jetson-poc-test"
+```
+
+The VM test records the installed, upgraded, and rolled-back deployments as
+JSON and checks that a marker written under `/var` survives both reboots.
+The companion passed the full lifecycle on a blank ARM64 QEMU disk using
+UEFI/systemd-boot: install A, upgrade to B, and roll back to A. The harness
+verified each booted OCI digest over SSH and confirmed that the `/var` marker
+survived both reboots.
+
+The checksum-verified NVIDIA R39.2.1 installer ISO reached `L4TLauncher.efi`
+from both USB and CD-ROM in QEMU `virt-10.1`. The launcher reported missing
+`EFI_HASH2_SERVICE_BINDING_PROTOCOL` and L4T Support protocols. It never
+started the Linux kernel or installer, and the test NVMe disk stayed blank.
+
+## Yocto build targets
+
+| KAS configuration | What it builds | What it can validate |
+| --- | --- | --- |
+| `kas/qemuarm64.yml` | Yocto ARM64 image with bootc/OSTree and a QEMU kernel | Generic OS boot, upgrade, and rollback on a disposable ARM64 QEMU disk |
+| `kas/orin-nano-bsp.yml` | `core-image-minimal` with the standard `meta-tegra` flash bundle | Jetson Orin Nano Developer Kit BSP baseline |
+| `kas/orin-nano-bootc.yml` | The same reusable bootc image recipe with the Orin Nano kernel and BSP | Tegra bootc artifact construction; hardware install and boot are separate milestones |
+| `kas/orin-nano-jetpack-7.2.1.yml` | Bootc OCI with the OE4T Wrynose Orin BSP and CUDA runtime, cuDNN, and TensorRT | JetPack 7.2.1 Yocto port; hardware install and boot are separate milestones |
+
+The original three profiles are pinned to Scarthgap and use **Jetson Linux
+R36.5.2 / JetPack 6.2.3** for Orin. The JetPack 7.2.1 target uses Wrynose and
+the `jetson-orin-nano-devkit-nvme` machine via
+[NVIDIA's supported Yocto path](https://docs.nvidia.com/jetson/archives/r39.2.1/DeveloperGuide/AR/YoctoOnJetson.html).
+Its BitBake, OE-Core, and
+`meta-tegra` revisions come from
+[OE4T's Wrynose snapshot](https://github.com/OE4T/tegra-demo-distro/tree/a644a900e6e1de4819b9b235888f410d534d53c5).
+
+Run builds as a non-root user on a [Yocto-compatible Linux host](https://docs.yoctoproject.org/scarthgap/ref-manual/system-requirements.html)
+with KAS (manifest format 16). On macOS, run KAS in an ARM64 Linux VM such as
+Lima; keep the checkout and build directories on the guest's Linux filesystem.
+Budget space for both toolchains, the NVIDIA downloads, and the OCI outputs.
+A 140 GiB builder holding the direct-build outputs ran out of build headroom
+when compiling Wrynose and Scarthgap concurrently.
+For the bootc configs, put `buildah` (rootless configured), `chunkah` (with
+`build --arch` support), `ostree`, `ostree-encap`, and `skopeo` on the KAS
+process's `PATH`. The base-layer exporter calls `skopeo` to read back the OCI
+manifest after writing it.
+
+From the project root, choose a profile and run:
+
+```sh
+profile=orin-nano-jetpack-7.2.1 # or qemuarm64, orin-nano-bsp, orin-nano-bootc
+export KAS_WORK_DIR="$PWD/.kas/work"
+export KAS_BUILD_DIR="$PWD/build-$profile"
+mkdir -p "$KAS_WORK_DIR"
+kas shell "kas/$profile.yml" -c "export PATH=\"\$PATH:$HOME/bin\"; exec bitbake generic-chunked-bootc-image"
+```
+
+The example expects custom host tools in `~/bin` or on KAS's system `PATH`.
+Add `-g` to the BitBake command to validate the graph without building. For
+the BSP baseline, use `kas build kas/orin-nano-bsp.yml` or run
+`bitbake -g core-image-minimal` in its KAS shell. Outputs are under
+`build-<profile>/tmp/deploy/images/<machine>/`. The bootc profiles produce
+OCI layout directories:
+
+- `generic-chunked-bootc-image.oci`: single-layer inspection artifact.
+- `generic-chunked-bootc-image-chunked.oci`: raw chunkah output.
+- `generic-chunked-bootc-image-base.oci`: OSTree base layer input.
+- `generic-chunked-bootc-image-hybrid.oci`: the candidate install image for the
+  inherited **bootc 1.1.0** path. The other OCI layouts are intermediate outputs.
+
+On ARM64 the bootc 1.1.0 installer calls `bootupctl` to install an EFI
+bootloader. `tekton/test-yocto-vm.sh` supplies a test-only installer adapter
+that writes Fedora's ARM64 GRUB fallback loader to the test disk's ESP. GRUB
+reads the active OSTree Boot Loader Specification entries on every boot. The
+test also configures the guest to access its disposable loopback registry.
+In-guest bootc operations require target `skopeo` for registry pulls and Podman
+for image-store maintenance. For the VM images, the Tekton runner supplies
+these through `CHUNKED_BOOTC_SKOPEO_STATIC` and `CHUNKED_BOOTC_PODMAN_STATIC_DIR`.
+The test guest uses Podman's `vfs` storage driver so image pruning works without
+overlayfs support in the QEMU kernel.
+The shared layer supplies no EFI payload and does not enable insecure test
+registries by default.
+
+## Boot and deployment milestones
+
+The three Scarthgap profiles passed BitBake dependency-graph generation (`bitbake -g`)
+and a dry run (`bitbake -n`) in an ARM64 Fedora 43 guest under Lima. The
+Wrynose Orin Nano NVMe profile completed a full BitBake build and produced a
+1.8 GiB hybrid OCI layout with manifest digest
+`sha256:9c56cf30cf9473ac57609539728789cbdb20befa11100abfc322490abed6f88f`.
+The ARM64 image config and all 33 layer digests verified. The packaged
+`6.8.12-l4t-r39.2.1-1021.21` kernel and initramfs match the BitBake deploy
+artifacts byte for byte. The package manifest contains bootc 1.1.0, CUDA driver
+and runtime 13.2.86, cuDNN 9.20.0.46, and TensorRT 10.16.2.10 (`libnvinfer10`).
+Jetson hardware validation is still pending.
+
+1. **VM:** The QEMU harness installs the `qemuarm64` hybrid into a disposable
+   virtual disk, then starts the installed kernel and initramfs from UEFI.
+   Two fresh Scarthgap BitBake images passed blank-disk install A → upgrade B →
+   rollback A under ARM64 QEMU with kernel `6.6.162-yocto-standard`. The booted
+   digest and `/etc/chunked-bootc-version` matched at every step, and the `/var`
+   marker survived both reboots. A and B had these OCI manifest digests:
+
+   - A: `sha256:188643474e88ca37fd161f2b3fe032c983af816ea950b176a5f67f17920f0466`
+   - B: `sha256:97dc7d63e8831fa3b8c5531ddda0be1478437490bd3742980bf7fa6f30894180`
+2. **Jetson BSP baseline:** Boot stock Jetson Linux on the target board or run
+   the `orin-nano-bsp` image using the board's matching `meta-tegra` flash
+   instructions. Confirm serial console, storage, and networking. Exercise the
+   GPU on a baseline that has the required CUDA userspace installed; the minimal
+   image does not include the full JetPack stack.
+3. **Jetson bootc:** Keep the known-good firmware and stock disk. On separate
+   supported media, integrate the Orin kernel, initramfs storage modules, DTB
+   handoff, and an EFI bootloader that follows the bootc deployment. Repeat the
+   A → B → A test with the Orin image, then run the actual CUDA or camera
+    workload. A generic ARM64 VM cannot validate Jetson UEFI, drivers, or hardware
+    acceleration. The Orin bootc build emits an OCI layout; flashing still
+    requires a Jetson-specific deployment workflow.
+
+## OpenShift Tekton
+
+[`tekton/pipeline.yaml`](tekton/pipeline.yaml) builds the Wrynose JetPack OCI on
+a dedicated ARM64 Linux builder over SSH, checks the package manifest, and
+records the image digest. It then builds two Scarthgap `qemuarm64` Yocto hybrids
+on the same builder and exercises blank-disk install, upgrade, and rollback.
+The Orin artifact, test images, bootc status JSON, and VM logs stay on the
+builder under `~/jetson-bootc-runs/<PipelineRun UID>/`.
+
+Use OpenShift Pipelines with `tekton.dev/v1` in a dedicated project. The builder
+needs a local checkout, the Yocto build prerequisites above, and noninteractive
+`sudo` for the disposable loopback installation. The VM test expects ARM64
+Fedora with Podman, Skopeo, QEMU, `edk2-aarch64`, `dosfstools`, `grub2-tools-extra`, ARM64
+GRUB EFI modules including `blscfg`, a static ARM64 `skopeo` at `~/bin/skopeo-static`, and
+ARM64 statically linked `podman`, `conmon`, `crun`, and `netavark` in
+`~/bin/podman-static/`.
+It binds the registry and guest SSH forwarding to ports 5550 and 5532 on
+loopback. Give the PipelineRun an image with Bash and OpenSSH that supports
+the task pod's OpenShift-assigned UID, and bind a Secret with the builder's
+`id_ed25519` and pinned `known_hosts`. The builder must be reachable from the
+task pod on SSH port 22. Keep the builder checkout fixed for the run.
+
+In that project, server-side dry-run `tekton/pipeline.yaml` before applying it.
+Then create a PipelineRun using the following template (replace the three
+parameter values and Secret name to match the dedicated builder):
+
+```yaml
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: jetson-bootc-poc-
+  labels:
+    app.kubernetes.io/part-of: jetson-bootc-poc
+spec:
+  pipelineRef:
+    name: jetson-bootc-poc
+  timeouts:
+    pipeline: 24h
+  params:
+    - name: ssh-image
+      value: registry.example.com/tools/bash-openssh:tag
+    - name: builder
+      value: bootc-builder@builder.example.com
+    - name: checkout
+      value: /home/bootc-builder/jetson-bootc-poc
+  workspaces:
+    - name: builder-ssh
+      secret:
+        secretName: jetson-bootc-poc-builder-ssh
+```
+
+## Reuse and provenance
+
+`meta-chunked-bootc/` is usable in another Scarthgap build independently of
+`meta-tegra`. Add the layer, use the example recipe or inherit `chunked-bootc`
+in a custom image, and enable `chunked-bootc-oci` and/or
+`chunked-bootc-chunkah` in `IMAGE_CLASSES`. Set `INITRAMFS_IMAGE` and, when the
+BSP uses a different artifact layout, override `CHUNKED_BOOTC_KERNEL_IMAGE` and
+`CHUNKED_BOOTC_INITRAMFS`. The kernel command line comes from the installer and
+bootloader; set `CHUNKED_BOOTC_KARGS` only for extra target-specific arguments.
+
+The layer was adapted from `yocto-poc/end-to-end-generic` in
+`hummingbird-ros2-poc` at `6008aa02201deb0276a3a679b378c05b698e881b`, with the
+OCI installer-probe fix from the newer `bootc-chunked-inference` layer. It
+reuses the bootc and libostree recipes, initramfs hook, and chunking pipeline.
+It takes the OCI architecture from the target, uses BitBake's deployed
+kernel/initramfs names, and keeps test-specific policy out of the shared
+defaults. The inference layer's OSTree slot-repair and privileged installer
+scripts were specific to the old demo's storage and boot path.
+
+This repository contains build metadata and scripts; NVIDIA binaries are
+fetched by the BSP recipes. Review the licenses of the selected BSP release
+and runtime packages before distributing built artifacts.
