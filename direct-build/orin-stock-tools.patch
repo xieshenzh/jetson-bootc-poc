@@ -1,0 +1,26 @@
+diff --git a/orin/Containerfile b/orin/Containerfile
+--- a/orin/Containerfile
++++ b/orin/Containerfile
+@@ -31,6 +31,7 @@
+     cargo-1.91 \
+     git \
+     go-md2man \
++    libarchive-dev \
+     libext2fs-dev \
+     libglib2.0-dev \
+     liblzma-dev \
+@@ -56,8 +57,13 @@
+     --sysconfdir=/etc \
+     --without-gpgme \
+     --with-libsystemd \
++    --with-libarchive \
++    --with-systemdsystemunitdir=/usr/lib/systemd/system \
++    --with-systemdsystemgeneratordir=/usr/lib/systemd/system-generators \
+     --disable-rofiles-fuse && \
+     make -j"$(nproc)" && \
+     make install && \
+-    make install-libLTLIBRARIES install-binPROGRAMS DESTDIR=/out && \
++    make install-libLTLIBRARIES install-binPROGRAMS install-ostree_bootPROGRAMS \
++         install-systemdsystemunitDATA install-systemdsystemgeneratorPROGRAMS \
++         DESTDIR=/out && \
+     ldconfig

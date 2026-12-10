@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = prereqs ]; then
+    exit 0
+fi
+
+. /usr/share/initramfs-tools/hook-functions
+copy_exec /usr/lib/ostree/ostree-prepare-root
+copy_file config /usr/lib/ostree/prepare-root.conf
+manual_add_modules nvme

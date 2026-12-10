@@ -7,13 +7,13 @@ if [[ $(uname -s) != Linux || $(uname -m) != aarch64 ]]; then
 fi
 
 recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-output=${1:?Usage: bash direct-build/build-image.sh NEW_OUTPUT_DIRECTORY [orin|orin-vendor LOCAL_BASE_IMAGE|vm SSH_PUBLIC_KEY VERSION]}
+output=${1:?Usage: bash direct-build/build-image.sh NEW_OUTPUT_DIRECTORY [orin|orin-vendor LOCAL_BASE_IMAGE|orin-stock LOCAL_BASE_IMAGE|vm SSH_PUBLIC_KEY VERSION]}
 target=${2:-orin}
 version=7.2.1
 build_contexts=()
 case "$target" in
     orin) ;;
-    orin-vendor)
+    orin-vendor|orin-stock)
         vendor_base=${3:?Specify the local image from prepare-vendor-rootfs.sh}
         podman image exists "$vendor_base"
         build_contexts+=(--build-context "vendor-rootfs=container-image://$vendor_base")
@@ -39,6 +39,41 @@ chunkah=quay.io/coreos/chunkah@sha256:71e593421c5de7dcc7c8c5c50e98d3bac572055a76
 git init -q "$output/reference"
 git -C "$output/reference" fetch --depth=1 https://github.com/yeetypete/bootc-jetson.git "$revision"
 git -C "$output/reference" checkout --detach FETCH_HEAD
+if [[ $target == orin-stock ]]; then
+    if ! podman run --rm "$vendor_base" sh -ec 'test ! -e /var/lib/containers/storage && test ! -e /run/containers/storage'; then
+        echo 'The stock build requires a vendor base without initialized container storage.' >&2
+        exit 1
+    fi
+    git -C "$output/reference" apply --recount "$recipe_dir/orin-stock-tools.patch"
+    podman build --platform linux/arm64 --target bootc-builder \
+        --iidfile "$output/tools.iid" "$output/reference/orin"
+    podman build --platform linux/arm64 "${build_contexts[@]}" \
+        --build-context "bootc-tools=container-image://$(<"$output/tools.iid")" \
+        --iidfile "$output/image.iid" --tag "$image" -f "$recipe_dir/orin-stock.Containerfile" "$recipe_dir"
+    image=$(<"$output/image.iid")
+    # Plain OSTree intentionally triggers the ComposeFS recommendation.
+    podman run --rm "$image" bootc container lint
+    podman run --rm "$image" dpkg --audit > "$output/dpkg-audit.log"
+    test ! -s "$output/dpkg-audit.log"
+    podman run --rm "$image" dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' > "$output/packages.tsv"
+    podman run --rm "$vendor_base" dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' > "$output/vendor-packages.tsv"
+    awk -F '\t' 'NR == FNR { if ($3 == "installed") installed[$1] = $2; next }
+        $3 == "installed" && installed[$1] != $2 { print "Stock package changed: " $1 > "/dev/stderr"; failed = 1 }
+        END { exit failed }' "$output/packages.tsv" "$output/vendor-packages.tsv"
+    stock_boot_files='
+        find /boot /usr/lib/modules /usr/lib/firmware -type f \
+            ! -path "/usr/lib/modules/*/vmlinuz" ! -path "/usr/lib/modules/*/initramfs.img" -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum
+        find /boot /usr/lib/modules /usr/lib/firmware -type l -printf "%p -> %l\n" | LC_ALL=C sort
+    '
+    podman run --rm "$vendor_base" bash -euo pipefail -c "$stock_boot_files" > "$output/vendor-boot-files.sha256"
+    podman run --rm "$image" bash -euo pipefail -c "$stock_boot_files" > "$output/boot-files.sha256"
+    cmp "$output/vendor-boot-files.sha256" "$output/boot-files.sha256"
+    podman run --rm "$image" sh -ec 'set -- /usr/lib/modules/*; test "$#" -eq 1; cmp /boot/Image "$1/vmlinuz"'
+    podman push --digestfile "$output/image.digest" "$image" "oci:$output/$target.oci:$version"
+    cat "$output/image.digest"
+    exit
+fi
 if [[ $target != vm ]]; then
     git -C "$output/reference" apply --recount "$recipe_dir/orin-jetpack-7.2.1.patch"
     if [[ $target == orin-vendor ]]; then

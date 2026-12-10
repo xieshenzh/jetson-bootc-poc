@@ -1,10 +1,10 @@
 # Jetson bootc PoC
 
 Evaluate bootc as the OS deployment and update mechanism for Jetson Orin.
-The target is **one bootc OCI image based on stock Jetson Linux R39.2.1
-(JetPack 7.2.1), with direct and BitBake build entry points**. Independent
-clean builds from the same pinned inputs must produce the same ARM64 OCI
-manifest digest.
+The target is **a Yocto-built ARM64 bootc OCI image based on Jetson Linux
+R39.2.1 (JetPack 7.2.1)**, with OpenShift Tekton running the build in CI.
+The direct build tests whether bootc can deploy the stock NVIDIA kernel, BSP,
+and JetPack userspace before integrating that approach into Yocto.
 
 ## Target workflow and remaining work
 
@@ -15,26 +15,24 @@ manifest digest.
    against the BSP-applied baseline, and document the additions and configuration
    changes required for bootc. Test plain OSTree without ComposeFS: the stock
    kernel disables EROFS and fs-verity.
-2. **Share assembly and export.** Have a custom BitBake recipe consume those
-   same NVIDIA inputs and invoke the same assembly and OCI export steps as the
-   direct entry point. Pin tools and dependencies and control timestamps and OCI
-   metadata that affect the digest. Build independently in clean output trees and
-   compare manifest digests. Standard OE4T `meta-tegra` image recipes assemble
-   an OpenEmbedded rootfs, so the existing profiles do not produce this artifact.
+2. **Produce the image with Yocto.** Use a custom BitBake recipe to consume
+   the official NVIDIA inputs and reuse the verified assembly and export steps
+   where practical. Pin tools and dependencies and check reproducibility in
+   clean Yocto builds. Standard OE4T `meta-tegra` image recipes assemble an
+   OpenEmbedded rootfs, so the existing profiles do not produce this artifact.
 3. **Validate the installed image.** Install to a blank virtual disk under ARM64
    QEMU and capture the boot result. Where the stock kernel boots in QEMU, verify
    A → B → A with booted OCI digests and `/var` persistence. On physical Orin,
    use the official Jetson ISO installation as the stock reference, and validate
    the Jetson boot chain, storage, networking, upgrade, rollback, persistence,
    and a CUDA smoke test using separate deployment media.
-4. **Automate and document the workflow.** Extend Tekton to run both build entry
-   points, check digest equality, run the applicable lifecycle checks, and retain
+4. **Automate and document the workflow.** Extend Tekton to build the Yocto
+   artifact, run the applicable lifecycle checks, and retain
    digests, manifests, and logs on the builder. Verify the PipelineRun in a
    dedicated OpenShift project and document build, deployment, and rollback steps.
 
-The stock-kernel OSTree image, custom BitBake recipe, and digest comparison are
-pending. The sections below document the existing experiments and what they
-verified.
+The stock-kernel direct build is described below. The custom BitBake recipe and
+its Tekton integration are pending.
 
 ## Direct-build experiments: JetPack 7.2.1
 
@@ -70,10 +68,8 @@ The preparation script checks NVIDIA's published hashes and runs
 `apply_binaries.sh` in a disposable Ubuntu build container. The second command
 builds the experimental ComposeFS image. It retains NVIDIA's BSP userspace
 but substitutes the same Canonical Orin Tegra kernel as the package-based
-build. The stock R39.2.1 BSP kernel disables EROFS and fs-verity. A bootc build
-that preserves the original JetPack components would use the plain OSTree
-backend and keep NVIDIA's stock kernel and matching modules. That variant has
-not been built or tested.
+build. The `orin-stock` target below uses plain OSTree with NVIDIA's original
+kernel, which disables EROFS and fs-verity.
 
 ```sh
 mkdir -m 700 "$HOME/jetson-vendor-prep"
@@ -104,6 +100,72 @@ ComposeFS root, and switched into Ubuntu 24.04.4 userspace. The longer probe
 did not reach the multi-user target or a login prompt before its timeout:
 NVIDIA's OP-TEE service failed, and the serial gettys timed out waiting for
 their devices. The OCI retains the original Jetson kernel command line.
+
+### Direct build with the stock NVIDIA kernel
+
+Prepare the same vendor base as above, then build `orin-stock` in a new
+directory. The OCI layout, digest, package inventories, and BSP file checksums
+are written there. This target keeps the stock BSP boot files and includes
+a separate initramfs for bootc's plain OSTree deployment. It adds bootc, OSTree,
+container tools, and selected JetPack runtime packages (CUDA runtime, cuDNN,
+and TensorRT).
+The build compares installed package versions and the contents of the stock
+boot files, firmware, and modules against the BSP-applied input image.
+
+The verified direct build produced manifest digest
+`sha256:5a62632222fde10e8899ceebd9cb93235cab165872ed53e64ea966c06c1c8b34`.
+The ARM64 OCI config and all six layers verified. All 2,038 installed baseline
+packages kept their versions, 22 packages were added, and `dpkg --audit` was
+clean. Bootc lint completed with six warnings covering the intentional lack of
+ComposeFS and inherited Ubuntu/BSP filesystem layout and state. Stock boot-file,
+module, and firmware checksums and symlink targets matched the BSP-applied
+baseline. The bootc kernel payload is byte-identical to NVIDIA's
+`6.8.12-1021-tegra` `/boot/Image`. The separate initramfs uses Ubuntu's
+`initramfs-tools` with an OSTree root setup hook and the NVMe driver. OSTree
+uses libarchive to import the OCI image and its systemd generator to expose
+the installed boot entries at runtime.
+Podman's package setup runs during the image build, so the build removes the
+storage metadata it generates. This lets the deployed system select and
+initialize its own storage driver on first use.
+
+```sh
+sudo bash direct-build/build-image.sh "$HOME/jetson-bootc-orin-stock" orin-stock \
+    localhost/jetson-bootc-poc-orin-vendor-base:7.2.1
+bash direct-build/test-stock-vm.sh "$HOME/jetson-bootc-orin-stock/orin-stock.oci" \
+    "$HOME/jetson-bootc-orin-stock-test"
+```
+
+Append `--shell` to the test command to open a root terminal in the guest
+after the automated checks. Exiting the shell shuts the VM down. The test
+uses a one-time SSH key and forwards only builder loopback port 5542
+(`QEMU_SSH_PORT` overrides it). The GRUB adapter, SSH setup, and overrides for
+services that block startup on generic QEMU hardware are applied to the test
+disk only. Use `bootc status`, `uname -r`, `dpkg-query`, and `systemctl --failed`
+from the guest to inspect the installation.
+
+The automated checks require an authenticated SSH session with a terminal,
+`multi-user.target`, the expected kernel and booted OCI digest, and a readable
+JetPack package database. The runtime checks load CUDA, cuDNN, and TensorRT and
+call their version APIs without a GPU. They also run an offline BusyBox
+container with Podman and inspect the exported ARM64 OCI archive with Skopeo.
+The command outputs are saved in the test directory.
+
+The image configures OSTree mount points, keeps the package database with the
+deployment, disables automatic APT updates, and defaults to `multi-user.target`
+instead of NVIDIA's first-boot desktop setup. The QEMU test uses ARM64 UEFI,
+Fedora GRUB with `blscfg`, Skopeo, OpenSSH, and noninteractive `sudo` for loopback
+disk installation. `bootc install to-filesystem --bootloader none` deployed the
+image to a blank emulated NVMe disk. QEMU `virt` booted the generated BLS entry
+with `acpi=off`, `console=ttyAMA0,115200`, `earlycon=pl011,0x09000000`, and
+`nokaslr`. The stock kernel mounted the OSTree deployment and Ubuntu reached
+`multi-user.target`. The test authenticated over SSH, allocated a terminal,
+matched the running kernel and `bootc status --json` digest, and queried the
+installed packages. The CUDA 13.2, cuDNN 9.20, and TensorRT 10.16.2 version calls
+passed inside the guest. Podman ran the offline container, and Skopeo inspected
+the ARM64 OCI archive. QEMU then powered off cleanly. `systemctl --failed`
+still showed Jetson-specific units and NVIDIA's first-boot swapfile service.
+Updates, rollback, the Jetson boot chain, and GPU execution remain unverified
+for this artifact.
 
 ### ARM64 VM lifecycle
 

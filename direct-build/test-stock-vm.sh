@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+image=$(realpath "${1:?Specify the orin-stock OCI layout}")
+output=${2:?Specify a new test output directory}
+mode=${3:---check}
+if [[ $mode != --check && $mode != --shell ]]; then
+    printf 'Use --check or --shell as the third argument.\n' >&2
+    exit 2
+fi
+ssh_port=${QEMU_SSH_PORT:-5542}
+if [[ ! $ssh_port =~ ^[1-9][0-9]{0,4}$ ]] || (( ssh_port < 1024 || ssh_port > 65535 )); then
+    printf 'QEMU_SSH_PORT must be between 1024 and 65535.\n' >&2
+    exit 2
+fi
+mkdir -m 700 -- "$output"
+output=$(realpath "$output")
+firmware=${AARCH64_EFI_DIR:-/usr/share/edk2/aarch64}
+disk="$output/disk.raw"
+target="$output/target"
+mkdir -- "$target"
+
+detach_disk() {
+    if [[ -n ${loop:-} ]]; then
+        if mountpoint -q "$target/boot/efi"; then sudo -n umount "$target/boot/efi"; fi
+        if mountpoint -q "$target"; then sudo -n umount "$target"; fi
+        sudo -n losetup -d "$loop"
+        loop=
+    fi
+}
+cleanup() {
+    if [[ -n ${vm_pid:-} ]]; then
+        kill "$vm_pid" 2>/dev/null || true
+        wait "$vm_pid" 2>/dev/null || true
+    fi
+    detach_disk
+}
+trap cleanup EXIT
+
+truncate -s 24G "$disk"
+sfdisk "$disk" >/dev/null <<'PARTITIONS'
+label: gpt
+name=esp, type=uefi, size=128M
+name=sysroot, type=linux
+PARTITIONS
+loop=$(sudo -n losetup --find --partscan --show "$disk")
+sudo -n mkfs.vfat "${loop}p1" >/dev/null
+sudo -n mkfs.ext4 -q "${loop}p2"
+sudo -n mount "${loop}p2" "$target"
+sudo -n mkdir -p "$target/boot/efi"
+sudo -n mount "${loop}p1" "$target/boot/efi"
+uuid=$(sudo -n blkid -s UUID -o value "${loop}p2")
+
+installer=$(sudo -n podman pull --quiet "oci:$image")
+sudo -n podman run --rm --privileged --pid=host --network=none --security-opt label=disable \
+    -v /dev:/dev -v "$target:/target:rbind" -v "$image:/input:ro" "$installer" \
+    bootc install to-filesystem --source-imgref oci:/input --target-imgref localhost/jetson-stock:testing \
+    --disable-selinux --generic-image --skip-finalize --skip-fetch-check --bootloader none \
+    --karg console=ttyAMA0,115200 --karg earlycon=pl011,0x09000000 --karg nokaslr /target \
+    2>&1 | tee "$output/install.log"
+
+# QEMU-only EFI adapter. Read the OSTree BLS entry from the installed disk.
+cat > "$output/grub.cfg" <<EOF
+set timeout=1
+search --no-floppy --fs-uuid --set=root $uuid
+set blsdir=/boot/loader/entries
+function load_video { true; }
+blscfg
+EOF
+grub2-mkstandalone -O arm64-efi --locales='' --fonts='' \
+    --modules='part_gpt fat ext2 search_fs_uuid blscfg linux' \
+    -o "$output/BOOTAA64.EFI" "boot/grub/grub.cfg=$output/grub.cfg"
+sudo -n install -Dm644 "$output/BOOTAA64.EFI" "$target/boot/efi/EFI/BOOT/BOOTAA64.EFI"
+sudo -n cat "$target"/boot/loader/entries/*.conf > "$output/installed-entry.conf"
+kernel_path=$(awk '$1 == "linux" { print $2 }' "$output/installed-entry.conf")
+installed_kernel=$(sudo -n sha256sum "$target$kernel_path")
+image_kernel=$(sudo -n podman run --rm "$installer" sha256sum /boot/Image)
+[[ ${installed_kernel%% *} == "${image_kernel%% *}" ]]
+kernel_release=${kernel_path##*/vmlinuz-}
+digest=$(skopeo inspect --raw "oci:$image" | sha256sum)
+
+# Configure SSH and skip hardware-only startup jobs on this disposable disk.
+deployment=("$target"/ostree/deploy/default/deploy/*/)
+[[ ${#deployment[@]} -eq 1 && -d ${deployment[0]} ]]
+sudo -n test -d "${deployment[0]}opt/nvidia"
+etc=${deployment[0]}etc
+ssh-keygen -q -t ed25519 -N '' -f "$output/id_ed25519"
+sudo -n ssh-keygen -A -f "${deployment[0]}"
+{
+    printf '[127.0.0.1]:%s ' "$ssh_port"
+    sudo -n cat "$etc/ssh/ssh_host_ed25519_key.pub"
+} > "$output/known_hosts"
+sudo -n install -m644 "$output/id_ed25519.pub" "$etc/ssh/stock-qemu-authorized-key"
+sudo -n tee "$etc/ssh/sshd_config.d/00-stock-qemu.conf" >/dev/null <<'SSH'
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile /etc/ssh/stock-qemu-authorized-key
+AllowUsers root
+SSH
+sudo -n touch "$etc/cloud/cloud-init.disabled"
+sudo -n tee "$etc/netplan/99-stock-qemu.yaml" >/dev/null <<'NETPLAN'
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    qemu-uplink:
+      match:
+        macaddress: '52:54:00:12:34:56'
+      addresses: [10.0.2.15/24]
+NETPLAN
+sudo -n chmod 600 "$etc/netplan/99-stock-qemu.yaml"
+sudo -n systemctl --root="${deployment[0]}" mask NetworkManager.service serial-getty@ttyGS0.service
+sudo -n systemctl --root="${deployment[0]}" enable ssh.socket systemd-networkd.service
+# NVIDIA units may live in /etc, so use drop-ins rather than masking them.
+for unit in nv-load-display-modules.service nv-l4t-usb-device-mode.service \
+    nv-tee-supplicant.service nv-ftpm-device-provision.service nv-power-adapter-check.service \
+    nvargus-daemon.service nvpmodel.service snapd.seeded.service; do
+    dropin="$etc/systemd/system/$unit.d"
+    sudo -n install -d "$dropin"
+    printf '[Unit]\nConditionPathExists=!/etc/ssh/stock-qemu-authorized-key\n' | \
+        sudo -n tee "$dropin/99-stock-qemu.conf" >/dev/null
+done
+detach_disk
+
+cp "$firmware/vars-template-pflash.raw" "$output/efi-vars.raw"
+qemu-system-aarch64 -machine virt,acpi=off -accel tcg -cpu max -smp 4 -m 4G \
+    -drive "if=pflash,format=raw,readonly=on,file=$firmware/QEMU_EFI-silent-pflash.raw" \
+    -drive "if=pflash,format=raw,file=$output/efi-vars.raw" \
+    -drive "if=none,format=raw,id=jetson,file=$disk" -device nvme,drive=jetson,serial=jetson-qemu \
+    -nic "user,restrict=on,model=virtio-net-pci,mac=52:54:00:12:34:56,hostfwd=tcp:127.0.0.1:$ssh_port-10.0.2.15:22" \
+    -display none -monitor none -serial "file:$output/serial.log" >"$output/qemu.log" 2>&1 &
+vm_pid=$!
+
+guest() {
+    ssh -i "$output/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3 \
+        -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$output/known_hosts" \
+        -p "$ssh_port" "$@"
+}
+
+deadline=$((SECONDS + 240))
+until guest -n root@127.0.0.1 systemctl is-active --quiet multi-user.target 2>"$output/ssh.log"; do
+    if ! kill -0 "$vm_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+        guest -n root@127.0.0.1 'systemctl list-jobs; systemctl --failed' >"$output/systemd.log" 2>&1 || true
+        printf 'VM did not reach multi-user over SSH; see %s/{serial,qemu,ssh,systemd}.log\n' "$output" >&2
+        exit 1
+    fi
+    sleep 3
+done
+
+guest -n root@127.0.0.1 bootc status --json > "$output/bootc-status.json"
+python3 - "$output/bootc-status.json" "sha256:${digest%% *}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as status_file:
+    booted = json.load(status_file)["status"]["booted"]
+if not booted or booted["ostree"] is None or booted["image"]["imageDigest"] != sys.argv[2]:
+    sys.exit(f"Expected booted OSTree image {sys.argv[2]}; got {booted}")
+PY
+[[ $(guest -n root@127.0.0.1 uname -r) == "$kernel_release" ]]
+guest -n -tt root@127.0.0.1 'test -t 0 && test -t 1'
+guest -n root@127.0.0.1 'set -e; id; uname -r; cat /etc/nv_tegra_release
+    ostree admin status
+    findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS /boot
+    dpkg-query -W nvidia-l4t-kernel cuda-cudart-13-2 libcudnn9-cuda-13 tensorrt-libs
+    systemctl --failed --no-pager' | tee "$output/guest-validation.log"
+guest root@127.0.0.1 python3 - <<'PY' | tee "$output/jetpack-runtime.log"
+import ctypes
+
+cuda = ctypes.CDLL("libcudart.so.13")
+version = ctypes.c_int()
+result = cuda.cudaRuntimeGetVersion(ctypes.byref(version))
+if result != 0 or version.value != 13020:
+    raise SystemExit(f"Unexpected CUDA runtime version: {version.value} (return code {result})")
+print(f"cudaRuntimeGetVersion: {version.value}")
+
+cudnn = ctypes.CDLL("libcudnn.so.9")
+cudnn.cudnnGetVersion.restype = ctypes.c_size_t
+version = cudnn.cudnnGetVersion()
+if version != 92000:
+    raise SystemExit(f"Unexpected cuDNN runtime version: {version}")
+print(f"cudnnGetVersion: {version}")
+
+tensorrt = ctypes.CDLL("libnvinfer.so.10")
+version = tensorrt.getInferLibVersion()
+if version != 101602:
+    raise SystemExit(f"Unexpected TensorRT runtime version: {version}")
+print(f"getInferLibVersion: {version}")
+PY
+guest root@127.0.0.1 sh -se <<'GUEST' | tee "$output/container-runtime.log"
+work=$(mktemp -d /var/tmp/stock-qemu.XXXXXXXX)
+cleanup() {
+    if [ -n "${image:-}" ]; then podman rmi "$image" || true; fi
+    rm -f "$work/busybox" "$work/rootfs.tar" "$work/image.oci"
+    rmdir "$work"
+}
+trap cleanup EXIT
+cp /usr/bin/busybox "$work/"
+tar -C "$work" -cf "$work/rootfs.tar" busybox
+image=$(podman import "$work/rootfs.tar")
+result=$(podman run --rm --network=none "$image" /busybox echo BOOTC_CONTAINER_OK)
+test "$result" = BOOTC_CONTAINER_OK
+printf '%s\n' "$result"
+podman save --format oci-archive -o "$work/image.oci" "$image"
+architecture=$(skopeo inspect --format '{{.Architecture}}' "oci-archive:$work/image.oci")
+test "$architecture" = arm64
+printf 'Skopeo inspected the exported %s OCI image\n' "$architecture"
+GUEST
+printf 'Stock-kernel QEMU SSH login and boot verified: sha256:%s\n' "${digest%% *}"
+shell_status=0
+if [[ $mode == --shell ]]; then
+    guest -tt root@127.0.0.1 || shell_status=$?
+fi
+guest -n root@127.0.0.1 systemctl --no-block poweroff || [[ $? == 255 ]]
+# Bound shutdown separately so a stalled device cannot leave the VM running.
+timeout 90 tail --pid="$vm_pid" -f /dev/null
+wait "$vm_pid"
+vm_pid=
+exit "$shell_status"

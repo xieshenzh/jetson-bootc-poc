@@ -1,0 +1,13 @@
+#!/bin/sh
+
+if [ "${1:-}" = prereqs ]; then
+    exit 0
+fi
+
+# Run before udev moves /dev to the new root.
+case " $(cat /proc/cmdline) " in
+    *' ostree='*)
+        . /scripts/functions
+        /usr/lib/ostree/ostree-prepare-root "${rootmnt:?}" || panic 'Failed to prepare OSTree root'
+        ;;
+esac
