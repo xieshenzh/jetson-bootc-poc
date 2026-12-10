@@ -1,0 +1,12 @@
+header:
+  version: 16
+  includes:
+    - kas/wrynose.yml
+
+machine: jetson-orin-nano-devkit-nvme
+
+repos:
+  meta-tegra:
+    url: https://github.com/OE4T/meta-tegra.git
+    branch: wrynose
+    commit: d0d54a8a9620bb1ad3a1d5b53d6e26bb81871689

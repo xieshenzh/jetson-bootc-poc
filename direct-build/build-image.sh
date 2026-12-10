@@ -37,8 +37,12 @@ image=localhost/jetson-bootc-poc-$target:$version
 chunkah=quay.io/coreos/chunkah@sha256:71e593421c5de7dcc7c8c5c50e98d3bac572055a76f399f61a491d123c20a523
 
 git init -q "$output/reference"
-git -C "$output/reference" fetch --depth=1 https://github.com/yeetypete/bootc-jetson.git "$revision"
-git -C "$output/reference" checkout --detach FETCH_HEAD
+if [[ -n ${JETSON_BOOTC_REFERENCE:-} ]]; then
+    git -C "$JETSON_BOOTC_REFERENCE" archive "$revision" | tar -x -C "$output/reference"
+else
+    git -C "$output/reference" fetch --depth=1 https://github.com/yeetypete/bootc-jetson.git "$revision"
+    git -C "$output/reference" checkout --detach FETCH_HEAD
+fi
 if [[ $target == orin-stock ]]; then
     if ! podman run --rm "$vendor_base" sh -ec 'test ! -e /var/lib/containers/storage && test ! -e /run/containers/storage'; then
         echo 'The stock build requires a vendor base without initialized container storage.' >&2

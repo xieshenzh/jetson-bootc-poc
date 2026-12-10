@@ -14,6 +14,10 @@ spec:
       description: Absolute path to the PoC checkout on the builder
     - name: operation
     - name: run-id
+    - name: image-profile
+      default: oe4t
+    - name: stock-baseline-run
+      default: ""
   workspaces:
     - name: builder-ssh
       readOnly: true
@@ -29,6 +33,10 @@ spec:
           value: $(params.operation)
         - name: RUN_ID
           value: $(params.run-id)
+        - name: IMAGE_PROFILE
+          value: $(params.image-profile)
+        - name: STOCK_BASELINE_RUN
+          value: $(params.stock-baseline-run)
         - name: SSH_WORKSPACE
           value: $(workspaces.builder-ssh.path)
       script: |
@@ -36,8 +44,10 @@ spec:
         set -euo pipefail
         [[ $BUILDER =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
         [[ $CHECKOUT =~ ^(/[a-zA-Z0-9_.-]+)+$ ]]
-        [[ $OPERATION == yocto-build || $OPERATION == yocto-vm-lifecycle ]]
+        [[ $OPERATION == yocto-build || $OPERATION == yocto-vm-validation || $OPERATION == yocto-vm-lifecycle ]]
         [[ $RUN_ID =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]
+        [[ $IMAGE_PROFILE == oe4t || $IMAGE_PROFILE == stock ]]
+        [[ -z $STOCK_BASELINE_RUN || $STOCK_BASELINE_RUN =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]
         umask 077
         key_dir=$(mktemp -d)
         trap 'rm -f "$key_dir/id_ed25519"; rmdir "$key_dir"' EXIT
@@ -45,7 +55,7 @@ spec:
         ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
           -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
           -o "UserKnownHostsFile=$SSH_WORKSPACE/known_hosts" -i "$key_dir/id_ed25519" \
-          "$BUILDER" bash "$CHECKOUT/tekton/run-on-builder.sh" "$OPERATION" "$RUN_ID"
+          "$BUILDER" bash "$CHECKOUT/tekton/run-on-builder.sh" "$OPERATION" "$RUN_ID" "$IMAGE_PROFILE" "$STOCK_BASELINE_RUN"
 ---
 apiVersion: tekton.dev/v1
 kind: Pipeline
@@ -58,6 +68,12 @@ spec:
     - name: ssh-image
     - name: builder
     - name: checkout
+    - name: image-profile
+      description: Use oe4t for the existing hybrid build or stock for the official Ubuntu BSP base
+      default: oe4t
+    - name: stock-baseline-run
+      description: Optional prior stock PipelineRun UID on this builder for upgrade and rollback testing
+      default: ""
   workspaces:
     - name: builder-ssh
   tasks:
@@ -76,10 +92,14 @@ spec:
           value: yocto-build
         - name: run-id
           value: $(context.pipelineRun.uid)
+        - name: image-profile
+          value: $(params.image-profile)
+        - name: stock-baseline-run
+          value: $(params.stock-baseline-run)
       workspaces:
         - name: builder-ssh
           workspace: builder-ssh
-    - name: install-upgrade-rollback-yocto
+    - name: validate-yocto-deployment
       runAfter: [build-jetpack-yocto]
       taskRef:
         name: jetson-bootc-on-builder
@@ -92,9 +112,13 @@ spec:
         - name: checkout
           value: $(params.checkout)
         - name: operation
-          value: yocto-vm-lifecycle
+          value: yocto-vm-validation
         - name: run-id
           value: $(context.pipelineRun.uid)
+        - name: image-profile
+          value: $(params.image-profile)
+        - name: stock-baseline-run
+          value: $(params.stock-baseline-run)
       workspaces:
         - name: builder-ssh
           workspace: builder-ssh

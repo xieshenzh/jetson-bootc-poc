@@ -15,7 +15,7 @@ and JetPack userspace before integrating that approach into Yocto.
    against the BSP-applied baseline, and document the additions and configuration
    changes required for bootc. Test plain OSTree without ComposeFS: the stock
    kernel disables EROFS and fs-verity.
-2. **Produce the image with Yocto.** Use a custom BitBake recipe to consume
+2. **Produce the image with Yocto.** Use the `jetson-stock-bootc-image` BitBake recipe to consume
    the official NVIDIA inputs and reuse the verified assembly and export steps
    where practical. Pin tools and dependencies and check reproducibility in
    clean Yocto builds. Standard OE4T `meta-tegra` image recipes assemble an
@@ -31,8 +31,66 @@ and JetPack userspace before integrating that approach into Yocto.
    digests, manifests, and logs on the builder. Verify the PipelineRun in a
    dedicated OpenShift project and document build, deployment, and rollback steps.
 
-The stock-kernel direct build is described below. The custom BitBake recipe and
-its Tekton integration are pending.
+### Build the stock image with BitBake
+
+On an ARM64 Linux builder with kas and rootless Podman, download the two
+official JetPack 7.2.1 archives listed below into a local directory. The BSP
+installer also requires `sudo -n podman` to create devices inside its chroot.
+Run from this checkout:
+
+```sh
+export JETSON_STOCK_INPUTS="$HOME/jetson-vendor-inputs-7.2.1"
+kas build kas/orin-nano-stock-7.2.1.yml
+```
+
+The stock profile shares the pinned Wrynose and `meta-tegra` configuration
+with the existing Orin Nano profile. It uses `meta-tegra`'s Orin machine and
+L4T release metadata to select the BSP, and installs the NVIDIA components
+through the official BSP installer and Debian packages. The BitBake target
+reuses the direct-build bootc assembly and checks; it does not run the generic
+OpenEmbedded image recipe or rebuild NVIDIA's kernel.
+
+The OCI layout, digest, and verification manifests are under
+`build/tmp/deploy/images/jetson-orin-nano-devkit-nvme/jetson-stock-bootc/`.
+The verified BitBake build produced ARM64 manifest digest
+`sha256:9556bcec79aa7dd456b997c989ab609fb19445a56288fa24c344130f1547c234`.
+All six layers verified. The build retained all 2,038 installed baseline
+package versions, added 22 packages, and matched the direct build's package
+inventories. The kernel, original initramfs, modules, and firmware matched the
+BSP-applied baseline. The two OCI digests differ.
+
+The BitBake image passed the ARM64 QEMU smoke test on a blank NVMe disk. It
+reached `multi-user.target` on the stock `6.8.12-1021-tegra` kernel, authenticated
+as root with an SSH terminal, and reported the expected booted OCI digest.
+CUDA, cuDNN, and TensorRT returned their expected version values; Podman ran
+the offline BusyBox container and Skopeo inspected the exported ARM64 archive.
+Several Jetson-specific services reported failures on the generic QEMU board.
+
+Run the smoke test against the resulting `image.oci`:
+
+```sh
+bash direct-build/test-stock-vm.sh \
+    build/tmp/deploy/images/jetson-orin-nano-devkit-nvme/jetson-stock-bootc/image.oci \
+    "$HOME/jetson-stock-yocto-qemu"
+```
+
+Append `--shell` to open an authenticated root terminal after the smoke test.
+
+To validate an update between two distinct stock builds, pass their OCI layouts
+in baseline and update order:
+
+```sh
+bash direct-build/test-stock-vm.sh /path/to/baseline/image.oci \
+    "$HOME/jetson-stock-yocto-lifecycle" --lifecycle /path/to/update/image.oci
+```
+
+The lifecycle test requires `nc` on the builder and uses a temporary
+builder-loopback registry on port 5550.
+It checks the booted digest after installation, upgrade and rollback, and
+checks that a test file in `/var` survives both transitions.
+The local lifecycle exercise booted the earlier direct build, switched to the
+BitBake image via the loopback registry, and rolled back to the direct build.
+The expected digest and `/var` marker were present after both reboots.
 
 ## Direct-build experiments: JetPack 7.2.1
 
@@ -164,8 +222,8 @@ installed packages. The CUDA 13.2, cuDNN 9.20, and TensorRT 10.16.2 version call
 passed inside the guest. Podman ran the offline container, and Skopeo inspected
 the ARM64 OCI archive. QEMU then powered off cleanly. `systemctl --failed`
 still showed Jetson-specific units and NVIDIA's first-boot swapfile service.
-Updates, rollback, the Jetson boot chain, and GPU execution remain unverified
-for this artifact.
+The later lifecycle exercise used this image as the baseline and rollback
+target. The physical Jetson boot chain and GPU execution remain unverified.
 
 ### ARM64 VM lifecycle
 
@@ -301,28 +359,35 @@ Jetson hardware validation is still pending.
     acceleration. The Orin bootc build emits an OCI layout; flashing still
     requires a Jetson-specific deployment workflow.
 
-## Existing OpenShift Tekton pipeline
+## OpenShift Tekton pipeline
 
-[`tekton/pipeline.yaml`](tekton/pipeline.yaml) builds the Wrynose JetPack OCI on
-a dedicated ARM64 Linux builder over SSH, checks the package manifest, and
-records the image digest. It then builds two Scarthgap `qemuarm64` Yocto hybrids
-on the same builder and exercises blank-disk install, upgrade, and rollback.
-The Orin artifact, test images, bootc status JSON, and VM logs stay on the
-builder under `~/jetson-bootc-runs/<PipelineRun UID>/`.
+[`tekton/pipeline.yaml`](tekton/pipeline.yaml) builds the selected OCI on a
+dedicated ARM64 Linux builder over SSH. It records the image digest and
+runs the validation for the selected `image-profile`:
 
-The Task, Pipeline, and example PipelineRun passed offline schema validation.
-Live validation and execution remain pending because the configured OpenShift
-API hostname does not resolve.
+- `oe4t` (default): verify the Wrynose JetPack package manifest, then exercise
+  blank-disk installation, upgrade, and rollback on two Scarthgap `qemuarm64`
+  companion images.
+- `stock`: use `kas/orin-nano-stock-7.2.1.yml` to build the official Ubuntu/BSP
+  base, then run the blank-disk QEMU smoke test against that same OCI digest.
+  To exercise upgrade and rollback instead, set `stock-baseline-run` to the
+  UID of a previous stock PipelineRun with its OCI still on the same builder.
+  Place the NVIDIA archives in `~/jetson-vendor-inputs-7.2.1` on the builder.
+
+Artifacts, bootc status JSON, and VM logs stay on the builder under
+`~/jetson-bootc-runs/<PipelineRun UID>/`. Live validation and execution remain
+pending because the configured OpenShift API hostname does not resolve.
 
 Use OpenShift Pipelines with `tekton.dev/v1` in a dedicated project. The builder
 needs a local checkout, the Yocto build prerequisites above, and noninteractive
-`sudo` for the disposable loopback installation. The VM test expects ARM64
-Fedora with Podman, Skopeo, QEMU, `edk2-aarch64`, `dosfstools`, `grub2-tools-extra`, ARM64
-GRUB EFI modules including `blscfg`, a static ARM64 `skopeo` at `~/bin/skopeo-static`, and
-ARM64 statically linked `podman`, `conmon`, `crun`, and `netavark` in
-`~/bin/podman-static/`.
-It binds the registry and guest SSH forwarding to ports 5550 and 5532 on
-loopback. Give the PipelineRun an image with Bash and OpenSSH that supports
+`sudo` for the disposable loopback installation. The VM tests expect ARM64
+Fedora with Podman, Skopeo, QEMU, `edk2-aarch64`, `dosfstools`,
+`grub2-tools-extra`, and ARM64 GRUB EFI modules including `blscfg`.
+The `oe4t` lifecycle test also requires a static ARM64 `skopeo` at
+`~/bin/skopeo-static` and static `podman`, `conmon`, `crun`, and `netavark`
+in `~/bin/podman-static/`. It uses loopback ports 5550 and 5532 for the registry
+and guest SSH, respectively. The stock smoke test uses loopback port 5542.
+Give the PipelineRun an image with Bash and OpenSSH that supports
 the task pod's OpenShift-assigned UID, and bind a Secret with the builder's
 `id_ed25519` and pinned `known_hosts`. The builder must be reachable from the
 task pod on SSH port 22. Keep the builder checkout fixed for the run.
@@ -350,6 +415,8 @@ spec:
       value: bootc-builder@builder.example.com
     - name: checkout
       value: /home/bootc-builder/jetson-bootc-poc
+    - name: image-profile
+      value: stock
   workspaces:
     - name: builder-ssh
       secret:

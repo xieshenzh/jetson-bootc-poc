@@ -1,0 +1,20 @@
+header:
+  version: 16
+  includes:
+    - kas/orin-nano-jetpack-base-7.2.1.yml
+
+repos:
+  project:
+    layers:
+      meta-jetson-stock:
+
+target: jetson-stock-bootc-image
+
+env:
+  JETSON_STOCK_INPUTS: null
+
+local_conf_header:
+  jetson_stock: |
+    UNINATIVE_URL = "https://downloads.yoctoproject.org/releases/uninative/${UNINATIVE_VERSION}/"
+    HOSTTOOLS += "podman sudo getent newuidmap newgidmap"
+    HOSTTOOLS_NONFATAL += "conmon crun pasta slirp4netns runc"

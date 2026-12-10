@@ -4,8 +4,29 @@ set -euo pipefail
 image=$(realpath "${1:?Specify the orin-stock OCI layout}")
 output=${2:?Specify a new test output directory}
 mode=${3:---check}
-if [[ $mode != --check && $mode != --shell ]]; then
-    printf 'Use --check or --shell as the third argument.\n' >&2
+image_ref=localhost/jetson-stock:testing
+disk_size=24G
+case "$mode" in
+    --check|--shell) ;;
+    --lifecycle)
+        if ! command -v nc >/dev/null; then
+            printf 'The lifecycle test requires nc on the builder.\n' >&2
+            exit 1
+        fi
+        update=$(realpath "${4:?Specify the update OCI layout}")
+        update_digest=$(skopeo inspect --raw "oci:$update" | sha256sum)
+        update_digest=sha256:${update_digest%% *}
+        registry=127.0.0.1:5550
+        guest_registry=10.0.2.100:5550
+        image_ref=$guest_registry/jetson-stock:testing
+        disk_size=32G
+        ;;
+    *) printf 'Use --check, --shell, or --lifecycle UPDATE_OCI.\n' >&2; exit 2 ;;
+esac
+digest=$(skopeo inspect --raw "oci:$image" | sha256sum)
+digest=sha256:${digest%% *}
+if [[ ${update_digest:-} == "$digest" ]]; then
+    printf 'Lifecycle validation requires two distinct OCI digests.\n' >&2
     exit 2
 fi
 ssh_port=${QEMU_SSH_PORT:-5542}
@@ -34,10 +55,11 @@ cleanup() {
         wait "$vm_pid" 2>/dev/null || true
     fi
     detach_disk
+    if [[ -n ${registry_id:-} ]]; then podman rm -f "$registry_id" >/dev/null; fi
 }
 trap cleanup EXIT
 
-truncate -s 24G "$disk"
+truncate -s "$disk_size" "$disk"
 sfdisk "$disk" >/dev/null <<'PARTITIONS'
 label: gpt
 name=esp, type=uefi, size=128M
@@ -54,7 +76,7 @@ uuid=$(sudo -n blkid -s UUID -o value "${loop}p2")
 installer=$(sudo -n podman pull --quiet "oci:$image")
 sudo -n podman run --rm --privileged --pid=host --network=none --security-opt label=disable \
     -v /dev:/dev -v "$target:/target:rbind" -v "$image:/input:ro" "$installer" \
-    bootc install to-filesystem --source-imgref oci:/input --target-imgref localhost/jetson-stock:testing \
+    bootc install to-filesystem --source-imgref oci:/input --target-imgref "$image_ref" \
     --disable-selinux --generic-image --skip-finalize --skip-fetch-check --bootloader none \
     --karg console=ttyAMA0,115200 --karg earlycon=pl011,0x09000000 --karg nokaslr /target \
     2>&1 | tee "$output/install.log"
@@ -77,7 +99,6 @@ installed_kernel=$(sudo -n sha256sum "$target$kernel_path")
 image_kernel=$(sudo -n podman run --rm "$installer" sha256sum /boot/Image)
 [[ ${installed_kernel%% *} == "${image_kernel%% *}" ]]
 kernel_release=${kernel_path##*/vmlinuz-}
-digest=$(skopeo inspect --raw "oci:$image" | sha256sum)
 
 # Configure SSH and skip hardware-only startup jobs on this disposable disk.
 deployment=("$target"/ostree/deploy/default/deploy/*/)
@@ -112,6 +133,12 @@ NETPLAN
 sudo -n chmod 600 "$etc/netplan/99-stock-qemu.yaml"
 sudo -n systemctl --root="${deployment[0]}" mask NetworkManager.service serial-getty@ttyGS0.service
 sudo -n systemctl --root="${deployment[0]}" enable ssh.socket systemd-networkd.service
+if [[ $mode == --lifecycle ]]; then
+    sudo -n install -d "$etc/containers/registries.conf.d"
+    printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$guest_registry" | \
+        sudo -n tee "$etc/containers/registries.conf.d/99-stock-qemu.conf" >/dev/null
+    sudo -n systemctl --root="${deployment[0]}" mask bootc-fetch-apply-updates.timer
+fi
 # NVIDIA units may live in /etc, so use drop-ins rather than masking them.
 for unit in nv-load-display-modules.service nv-l4t-usb-device-mode.service \
     nv-tee-supplicant.service nv-ftpm-device-provision.service nv-power-adapter-check.service \
@@ -124,11 +151,16 @@ done
 detach_disk
 
 cp "$firmware/vars-template-pflash.raw" "$output/efi-vars.raw"
+network="user,restrict=on,model=virtio-net-pci,mac=52:54:00:12:34:56,hostfwd=tcp:127.0.0.1:$ssh_port-10.0.2.15:22"
+if [[ $mode == --lifecycle ]]; then
+    # Give the isolated guest a TCP connection to the builder's loopback registry.
+    network+=",guestfwd=tcp:$guest_registry-cmd:nc 127.0.0.1 5550"
+fi
 qemu-system-aarch64 -machine virt,acpi=off -accel tcg -cpu max -smp 4 -m 4G \
     -drive "if=pflash,format=raw,readonly=on,file=$firmware/QEMU_EFI-silent-pflash.raw" \
     -drive "if=pflash,format=raw,file=$output/efi-vars.raw" \
     -drive "if=none,format=raw,id=jetson,file=$disk" -device nvme,drive=jetson,serial=jetson-qemu \
-    -nic "user,restrict=on,model=virtio-net-pci,mac=52:54:00:12:34:56,hostfwd=tcp:127.0.0.1:$ssh_port-10.0.2.15:22" \
+    -nic "$network" \
     -display none -monitor none -serial "file:$output/serial.log" >"$output/qemu.log" 2>&1 &
 vm_pid=$!
 
@@ -138,18 +170,21 @@ guest() {
         -p "$ssh_port" "$@"
 }
 
-deadline=$((SECONDS + 240))
-until guest -n root@127.0.0.1 systemctl is-active --quiet multi-user.target 2>"$output/ssh.log"; do
-    if ! kill -0 "$vm_pid" 2>/dev/null || (( SECONDS >= deadline )); then
-        guest -n root@127.0.0.1 'systemctl list-jobs; systemctl --failed' >"$output/systemd.log" 2>&1 || true
-        printf 'VM did not reach multi-user over SSH; see %s/{serial,qemu,ssh,systemd}.log\n' "$output" >&2
-        exit 1
-    fi
-    sleep 3
-done
+wait_for_boot() {
+    local previous=${1:-} current deadline=$((SECONDS + 240))
+    until current=$(guest -n root@127.0.0.1 'systemctl is-active --quiet multi-user.target && cat /proc/sys/kernel/random/boot_id' 2>"$output/ssh.log") && [[ $current != "$previous" ]]; do
+        if ! kill -0 "$vm_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+            guest -n root@127.0.0.1 'systemctl list-jobs; systemctl --failed' >"$output/systemd.log" 2>&1 || true
+            printf 'VM did not reach multi-user over SSH; see %s/{serial,qemu,ssh,systemd}.log\n' "$output" >&2
+            exit 1
+        fi
+        sleep 3
+    done
+}
 
-guest -n root@127.0.0.1 bootc status --json > "$output/bootc-status.json"
-python3 - "$output/bootc-status.json" "sha256:${digest%% *}" <<'PY'
+check_boot() {
+    guest -n root@127.0.0.1 bootc status --json > "$output/$1.json"
+    python3 - "$output/$1.json" "$2" <<'PY'
 import json
 import sys
 
@@ -158,7 +193,18 @@ with open(sys.argv[1], encoding="utf-8") as status_file:
 if not booted or booted["ostree"] is None or booted["image"]["imageDigest"] != sys.argv[2]:
     sys.exit(f"Expected booted OSTree image {sys.argv[2]}; got {booted}")
 PY
-[[ $(guest -n root@127.0.0.1 uname -r) == "$kernel_release" ]]
+    [[ $(guest -n root@127.0.0.1 uname -r) == "$kernel_release" ]]
+}
+
+reboot_guest() {
+    local previous
+    previous=$(guest -n root@127.0.0.1 cat /proc/sys/kernel/random/boot_id)
+    guest -n root@127.0.0.1 systemctl --no-block reboot || [[ $? == 255 ]]
+    wait_for_boot "$previous"
+}
+
+wait_for_boot
+check_boot bootc-status "$digest"
 guest -n -tt root@127.0.0.1 'test -t 0 && test -t 1'
 guest -n root@127.0.0.1 'set -e; id; uname -r; cat /etc/nv_tegra_release
     ostree admin status
@@ -207,14 +253,35 @@ architecture=$(skopeo inspect --format '{{.Architecture}}' "oci-archive:$work/im
 test "$architecture" = arm64
 printf 'Skopeo inspected the exported %s OCI image\n' "$architecture"
 GUEST
-printf 'Stock-kernel QEMU SSH login and boot verified: sha256:%s\n' "${digest%% *}"
+printf 'Stock-kernel QEMU SSH login and boot verified: %s\n' "$digest"
+if [[ $mode == --lifecycle ]]; then
+    registry_id=$(podman run --rm -d -p "$registry:5000" docker.io/library/registry:2)
+    for attempt in {1..30}; do
+        if curl -fsS "http://$registry/v2/" >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    registry_ref="$registry/${image_ref#*/}"
+    skopeo copy --preserve-digests --dest-tls-verify=false "oci:$update" "docker://$registry_ref"
+    [[ $(skopeo inspect --tls-verify=false --format '{{.Digest}}' "docker://$registry_ref") == "$update_digest" ]]
+    guest -n root@127.0.0.1 curl -fsS --max-time 10 "http://$guest_registry/v2/" > /dev/null
+    guest -n root@127.0.0.1 'printf "%s\n" persistence > /var/lib/bootc-poc-marker'
+    guest -n root@127.0.0.1 bootc upgrade 2>&1 | tee "$output/upgrade.log"
+    reboot_guest
+    check_boot upgraded-b "$update_digest"
+    [[ $(guest -n root@127.0.0.1 cat /var/lib/bootc-poc-marker) == persistence ]]
+    guest -n root@127.0.0.1 bootc rollback 2>&1 | tee "$output/rollback.log"
+    reboot_guest
+    check_boot rolled-back-a "$digest"
+    [[ $(guest -n root@127.0.0.1 cat /var/lib/bootc-poc-marker) == persistence ]]
+    printf 'Stock upgrade and rollback verified with persistent /var: %s -> %s -> %s\n' "$digest" "$update_digest" "$digest"
+fi
 shell_status=0
 if [[ $mode == --shell ]]; then
     guest -tt root@127.0.0.1 || shell_status=$?
 fi
 guest -n root@127.0.0.1 systemctl --no-block poweroff || [[ $? == 255 ]]
-# Bound shutdown separately so a stalled device cannot leave the VM running.
-timeout 90 tail --pid="$vm_pid" -f /dev/null
+# Allow for systemd's 90-second service stop timeout, then clean up the VM.
+timeout 120 tail --pid="$vm_pid" -f /dev/null
 wait "$vm_pid"
 vm_pid=
 exit "$shell_status"
