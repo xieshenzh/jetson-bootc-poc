@@ -1,0 +1,131 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: yocto-bootc-build
+spec:
+  description: Build an OCI layout selected from a kas/BitBake build using a prebuilt Yocto builder image.
+  params:
+    - name: yocto-builder-image
+      description: Digest-pinned builder image with kas, Bash, Git, Python, Skopeo and the tools required by the selected recipes.
+    - name: kas-config
+      description: Path to a kas YAML file relative to the staged source checkout.
+    - name: image-target
+      description: BitBake image target.
+    - name: oci-layout
+      description: Bootc OCI layout path relative to KAS_BUILD_DIR, including any MACHINE-specific directories.
+    - name: expected-platform
+      description: Expected OCI platform, e.g. linux/arm64 or linux/amd64.
+    - name: oci-transform
+      description: Optional Bash script in the source checkout; receives the source and new OCI layout paths.
+      default: ""
+  workspaces:
+    - name: source
+      description: Staged Yocto project checkout at the required revision.
+    - name: build-tools
+      description: Checkout containing tekton/yocto-build.sh; can be the same checkout as source.
+      readOnly: true
+    - name: output
+      description: Persistent workspace for per-attempt build directories and OCI layouts.
+    - name: cache
+      description: Writable workspace for shared downloads and builder-specific sstate.
+    - name: inputs
+      description: Optional read-only BSP or other build inputs at /workspace/inputs.
+      mountPath: /workspace/inputs
+      optional: true
+      readOnly: true
+  results:
+    - name: oci-layout
+      description: Verified OCI layout path relative to the output workspace.
+    - name: image-digest
+      description: SHA-256 digest of the selected OCI manifest.
+  steps:
+    - name: build
+      image: $(params.yocto-builder-image)
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: BUILDER_IMAGE
+          value: $(params.yocto-builder-image)
+        - name: KAS_CONFIG
+          value: $(params.kas-config)
+        - name: IMAGE_TARGET
+          value: $(params.image-target)
+        - name: OCI_LAYOUT
+          value: $(params.oci-layout)
+        - name: EXPECTED_PLATFORM
+          value: $(params.expected-platform)
+        - name: OCI_TRANSFORM
+          value: $(params.oci-transform)
+        - name: BUILD_TOOLS
+          value: $(workspaces.build-tools.path)
+        - name: OUTPUT
+          value: $(workspaces.output.path)
+        - name: CACHE
+          value: $(workspaces.cache.path)
+        - name: RUN_NAME
+          value: $(context.taskRun.name)
+        - name: LAYOUT_RESULT
+          value: $(results.oci-layout.path)
+        - name: DIGEST_RESULT
+          value: $(results.image-digest.path)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [[ ! $BUILDER_IMAGE =~ @sha256:([a-f0-9]{64})$ ]]; then
+            printf 'yocto-builder-image must be pinned by sha256 digest\n' >&2
+            exit 2
+        fi
+        builder_digest=${BASH_REMATCH[1]}
+        if [[ ! $OCI_LAYOUT =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./+-]*$ || /$OCI_LAYOUT/ == */../* ]]; then
+            printf 'oci-layout must be relative to the BitBake build directory\n' >&2
+            exit 2
+        fi
+        if [[ -n $OCI_TRANSFORM ]]; then
+            checkout=$(pwd -P)
+            transform=$(realpath -e -- "$checkout/$OCI_TRANSFORM")
+            if [[ $transform != "$checkout/"* || ! -f $transform ]]; then
+                printf 'oci-transform must be a script within the source checkout\n' >&2
+                exit 2
+            fi
+        fi
+        source "$BUILD_TOOLS/tekton/yocto-build.sh"
+        OUTPUT=$(cd -- "$OUTPUT" && pwd -P)
+        CACHE=$(cd -- "$CACHE" && pwd -P)
+        run_dir=$(mktemp -d "$OUTPUT/$RUN_NAME.XXXXXXXX")
+        export KAS_WORK_DIR="$run_dir/work" KAS_BUILD_DIR="$run_dir/build"
+        export DL_DIR="$CACHE/downloads" SSTATE_DIR="$CACHE/sstate-cache/$builder_digest"
+        mkdir -p -- "$KAS_WORK_DIR" "$DL_DIR" "$SSTATE_DIR"
+        git rev-parse HEAD > "$run_dir/source-commit"
+        printf '%s\n' "$BUILDER_IMAGE" > "$run_dir/builder-image"
+        printf 'CHUNKED_BOOTC_BUILD_TOOLS_ID = "sha256:%s"\n' "$builder_digest" > "$run_dir/builder.conf"
+        yocto_build "$KAS_CONFIG" "$IMAGE_TARGET" -R "$run_dir/builder.conf"
+
+        layout=$(realpath -e -- "$KAS_BUILD_DIR/$OCI_LAYOUT")
+        if [[ $layout != "$KAS_BUILD_DIR/"* || ! -f "$layout/oci-layout" ]]; then
+            printf 'No OCI layout at %s within the build directory\n' "$OCI_LAYOUT" >&2
+            exit 1
+        fi
+        if [[ -n $OCI_TRANSFORM ]]; then
+            oci_manifest_digest "$layout" > "$run_dir/source-image.digest"
+            bash "$transform" "$layout" "$run_dir/transformed.oci"
+            layout=$(realpath -e -- "$run_dir/transformed.oci")
+            if [[ $layout != "$run_dir/"* || ! -f "$layout/oci-layout" ]]; then
+                printf 'OCI transform did not produce a layout in its run directory\n' >&2
+                exit 1
+            fi
+        fi
+        skopeo inspect --config "oci:$layout" | python3 -c '
+        import json, sys
+
+        image = json.load(sys.stdin)
+        platform = "/".join((image["os"], image["architecture"]))
+        if sys.argv[1].count("/") == 2 and image.get("variant"):
+            platform += "/" + image["variant"]
+        if platform != sys.argv[1]:
+            sys.exit(f"Expected {sys.argv[1]}, found {platform}")
+        if (image.get("config", {}).get("Labels") or {}).get("containers.bootc") != "1":
+            sys.exit("OCI image does not declare containers.bootc=1")
+        ' "$EXPECTED_PLATFORM"
+        digest=$(oci_manifest_digest "$layout")
+        printf '%s\n' "$digest" > "$run_dir/image.digest"
+        printf '%s' "${layout#"$OUTPUT/"}" > "$LAYOUT_RESULT"
+        printf '%s' "$digest" > "$DIGEST_RESULT"

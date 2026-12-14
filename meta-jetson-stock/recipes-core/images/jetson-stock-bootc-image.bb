@@ -22,6 +22,7 @@ JETSON_STOCK_SCRIPTS = "${JETSON_STOCK_LAYERDIR}/../direct-build"
 # builder. The build scripts verify NVIDIA's published archive hashes and
 # compare package versions and boot payloads before exporting the OCI layout.
 do_assemble[network] = "1"
+do_assemble[vardeps] += "CHUNKED_BOOTC_BUILD_TOOLS_ID"
 do_assemble[cleandirs] = "${WORKDIR}/stock-build"
 do_assemble[file-checksums] += " \
     ${JETSON_STOCK_SAMPLE}:True ${JETSON_STOCK_BSP}:True \

@@ -1,0 +1,8 @@
+header:
+  version: 16
+  includes:
+    - kas/orin-nano-stock-7.2.1.yml
+
+local_conf_header:
+  tekton_stock_inputs: |
+    JETSON_STOCK_INPUTS ?= "/workspace/inputs"

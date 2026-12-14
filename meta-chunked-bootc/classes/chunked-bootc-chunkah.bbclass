@@ -44,7 +44,7 @@ addtask chunked_bootc_chunk after do_rootfs before do_image
 # layer tars — run it under fakeroot
 do_chunked_bootc_chunk[fakeroot] = "1"
 do_chunked_bootc_chunk[dirs] = "${IMGDEPLOYDIR}"
-do_chunked_bootc_chunk[vardeps] += "CHUNKED_BOOTC_CHUNKAH CHUNKED_BOOTC_MAX_LAYERS CHUNKED_BOOTC_LABELS"
+do_chunked_bootc_chunk[vardeps] += "CHUNKED_BOOTC_CHUNKAH CHUNKED_BOOTC_MAX_LAYERS CHUNKED_BOOTC_LABELS CHUNKED_BOOTC_BUILD_TOOLS_ID"
 do_chunked_bootc_chunk() {
     set -eu
     [ -n "${CHUNKED_BOOTC_OCI_ARCH}" ] || bbfatal "chunked-bootc: set CHUNKED_BOOTC_OCI_ARCH for ${TARGET_ARCH}"
@@ -74,7 +74,7 @@ PY
 addtask chunked_bootc_hybrid after do_chunked_bootc_chunk before do_image
 do_chunked_bootc_hybrid[dirs] = "${IMGDEPLOYDIR}"
 do_chunked_bootc_hybrid[file-checksums] += "${CHUNKED_BOOTC_ASSEMBLE}:True"
-do_chunked_bootc_hybrid[vardeps] += "CHUNKED_BOOTC_HYBRID CHUNKED_BOOTC_BASE_REF CHUNKED_BOOTC_BASE_SYMLINKS CHUNKED_BOOTC_BASE_MOUNTPOINTS CHUNKED_BOOTC_OSTREE CHUNKED_BOOTC_OSTREE_ENCAP CHUNKED_BOOTC_ASSEMBLE"
+do_chunked_bootc_hybrid[vardeps] += "CHUNKED_BOOTC_HYBRID CHUNKED_BOOTC_BASE_REF CHUNKED_BOOTC_BASE_SYMLINKS CHUNKED_BOOTC_BASE_MOUNTPOINTS CHUNKED_BOOTC_OSTREE CHUNKED_BOOTC_OSTREE_ENCAP CHUNKED_BOOTC_ASSEMBLE CHUNKED_BOOTC_BUILD_TOOLS_ID"
 do_chunked_bootc_hybrid() {
     set -eu
     [ "${CHUNKED_BOOTC_HYBRID}" = "1" ] || return 0

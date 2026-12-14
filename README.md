@@ -364,77 +364,122 @@ Jetson hardware validation is still pending.
 
 ## OpenShift Tekton pipeline
 
-[`tekton/pipeline.yaml`](tekton/pipeline.yaml) builds the selected OCI on a
-dedicated ARM64 Linux builder over SSH. It records the image digest and
-runs the validation for the selected `image-profile`:
+[`tekton/pipeline.yaml`](tekton/pipeline.yaml) runs kas and BitBake **inside
+the Tekton pod** using `yocto-builder-image`. It exports a bootc OCI layout
+and its manifest digest for a later publication or install test.
 
-- `oe4t` (default): verify the Wrynose JetPack package manifest, then exercise
-  blank-disk installation, upgrade, and rollback on two Scarthgap `qemuarm64`
-  companion images.
-- `stock`: use `kas/orin-nano-stock-7.2.1.yml` to build the official Ubuntu/BSP
-  base, then run the blank-disk QEMU smoke test against that same OCI digest.
-  To exercise upgrade and rollback instead, set `stock-baseline-run` to the
-  UID of a previous stock PipelineRun with its OCI still on the same builder.
-  Place the NVIDIA archives in `~/jetson-vendor-inputs-7.2.1` on the builder.
+[`tekton/yocto-bootc-task.yaml`](tekton/yocto-bootc-task.yaml) adapts the
+model-independent build step from `hummingbird-ros2-poc`'s Phase 4 Tekton
+pipeline. It keeps the digest-pinned builder image and the source, output,
+and cache workspace contract. The task accepts a kas config, BitBake target,
+OCI layout path, and expected target platform. Your recipe chooses how to
+build and chunk the image. For OpenEmbedded rootfs images, reuse
+`meta-chunked-bootc` and select the installable `*-hybrid.oci` output (the
+`*-chunked.oci` output alone lacks the encapsulated OSTree base).
 
-Artifacts, bootc status JSON, and VM logs stay on the builder under
-`~/jetson-bootc-runs/<PipelineRun UID>/`. Live validation and execution remain
-pending because the configured OpenShift API hostname does not resolve.
+Use the existing ROS2 project's `openshift/yocto-builder.Containerfile` and
+`openshift/phase4-builder-buildconfig.yaml` under
+`yocto-poc/bootc-chunked-inference/` to build `yocto-bootc-builder:5.2` where
+that toolchain meets your recipe's requirements. Supply the resulting image
+by digest. The worker must be able to run the **builder image**; the expected
+platform refers to the **target OCI image**. Recipes that execute target
+binaries may also require a matching worker architecture. Run BitBake as a
+non-root user with writable Linux output/cache volumes and the container
+permissions required by your recipes' assembly tools.
 
-Use OpenShift Pipelines with `tekton.dev/v1` in a dedicated project. The builder
-needs a local checkout, the Yocto build prerequisites above, and noninteractive
-`sudo` for the disposable loopback installation. The VM tests expect ARM64
-Fedora with Podman, Skopeo, QEMU, `edk2-aarch64`, `dosfstools`,
-`grub2-tools-extra`, and ARM64 GRUB EFI modules including `blscfg`.
-The `oe4t` lifecycle test also requires a static ARM64 `skopeo` at
-`~/bin/skopeo-static` and static `podman`, `conmon`, `crun`, and `netavark`
-in `~/bin/podman-static/`. It uses loopback ports 5550 and 5532 for the registry
-and guest SSH, respectively. The stock smoke test uses loopback port 5542.
-Give the PipelineRun an image with Bash and OpenSSH that supports
-the task pod's OpenShift-assigned UID, and bind a Secret with the builder's
-`id_ed25519` and pinned `known_hosts`. The builder must be reachable from the
-task pod on SSH port 22. Keep the builder checkout fixed for the run.
-
-In that project, server-side dry-run `tekton/pipeline.yaml` before applying it.
-Then create a PipelineRun using the following template (replace the three
-parameter values and Secret name to match the dedicated builder):
+In a dedicated OpenShift Pipelines project, server-side dry-run and apply
+`tekton/yocto-bootc-task.yaml` and `tekton/pipeline.yaml`. For example, with
+this checkout staged at the root of `yocto-source`:
 
 ```yaml
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
-  generateName: jetson-bootc-poc-
-  labels:
-    app.kubernetes.io/part-of: jetson-bootc-poc
+  generateName: qemuarm64-bootc-build-
 spec:
   pipelineRef:
-    name: jetson-bootc-poc
+    name: yocto-bootc
   timeouts:
-    pipeline: 24h
+    pipeline: 13h
   params:
-    - name: ssh-image
-      value: registry.example.com/tools/bash-openssh:tag
-    - name: builder
-      value: bootc-builder@builder.example.com
-    - name: checkout
-      value: /home/bootc-builder/jetson-bootc-poc
-    - name: image-profile
-      value: stock
+    - name: yocto-builder-image
+      value: registry.example.com/ci/yocto-bootc-builder@sha256:REPLACE_WITH_BUILDER_DIGEST
+    - name: kas-config
+      value: kas/qemuarm64.yml
+    - name: image-target
+      value: generic-chunked-bootc-image
+    - name: oci-layout
+      value: tmp/deploy/images/qemuarm64/generic-chunked-bootc-image-hybrid.oci
+    - name: expected-platform
+      value: linux/arm64
   workspaces:
-    - name: builder-ssh
-      secret:
-        secretName: jetson-bootc-poc-builder-ssh
+    - name: source
+      persistentVolumeClaim:
+        claimName: yocto-source
+    - name: build-tools
+      persistentVolumeClaim:
+        claimName: yocto-source
+    - name: output
+      persistentVolumeClaim:
+        claimName: yocto-output
+    - name: cache
+      persistentVolumeClaim:
+        claimName: yocto-cache
 ```
+
+For another project, stage its checkout in `source` and bind this repository
+at `build-tools`. Reuse the same Task via `taskRef` in a Pipeline. A later
+task can mount the same output workspace and consume the `oci-layout` and
+`image-digest` results for publication or install validation. The layout path
+is relative to that workspace; the build task checks the platform and bootc
+label before returning the manifest digest. Board install and lifecycle
+checks belong in the consuming pipeline.
+
+### Stock Jetson build in Tekton
+
+For the stock NVIDIA Ubuntu/BSP image, set `kas-config` to
+`kas/orin-nano-stock-tekton.yml`, `image-target` to `jetson-stock-bootc-image`,
+and `oci-layout` to
+`tmp/deploy/images/jetson-orin-nano-devkit-nvme/jetson-stock-bootc/image.oci`.
+Keep `expected-platform: linux/arm64`. Bind a dedicated PVC containing the
+two official archives at its root to the optional `inputs` workspace. For a
+Chunkah repack, set `oci-transform` to `tekton/chunk-stock-image.sh`. The
+pipeline retains the original BitBake output and reports the digest of the
+repacked layout. Use that digest for the EC2 install test.
+
+Schedule the stock build on a native ARM64 worker (set
+`spec.taskRunTemplate.podTemplate.nodeSelector.kubernetes.io/arch: arm64` in
+the PipelineRun). This profile needs a qualified ARM64 builder image with
+the [stock host prerequisites](#build-the-stock-image-with-bitbake),
+including Podman with build contexts and image mounts, `jq`, and provision
+for NVIDIA's rootful `apply_binaries.sh` step while BitBake runs as non-root.
+Confirm that nested Podman, noninteractive `sudo`, and device-node creation
+work under the dedicated build service account's approved pod security
+configuration. The ROS2 builder image by itself does not provide this
+stock BSP setup; the ARM64 builder and its pod setup still need validation.
+
+The earlier VM-delegating tasks are retained in
+[`tekton/ssh-pipeline.yaml`](tekton/ssh-pipeline.yaml) for existing callers.
 
 ## Reuse and provenance
 
-`meta-chunked-bootc/` is usable in another Scarthgap build independently of
-`meta-tegra`. Add the layer, use the example recipe or inherit `chunked-bootc`
-in a custom image, and enable `chunked-bootc-oci` and/or
-`chunked-bootc-chunkah` in `IMAGE_CLASSES`. Set `INITRAMFS_IMAGE` and, when the
-BSP uses a different artifact layout, override `CHUNKED_BOOTC_KERNEL_IMAGE` and
-`CHUNKED_BOOTC_INITRAMFS`. The kernel command line comes from the installer and
-bootloader; set `CHUNKED_BOOTC_KARGS` only for extra target-specific arguments.
+`meta-chunked-bootc/` is an OpenEmbedded `core` layer for Scarthgap and
+Wrynose, independent of `meta-tegra` and the ROS2/inference payload. Add the
+layer, use the example recipe or inherit `chunked-bootc` in your own image,
+and include `bootc`, `ostree`, and the kernel packages (see the example recipe).
+For a chunked bootc image, enable `chunked-bootc-chunkah` in `IMAGE_CLASSES`
+and set `CHUNKED_BOOTC_HYBRID = "1"`. Enable `chunked-bootc-oci` and add `oci`
+to `IMAGE_FSTYPES` if you also want the unchunked OCI.
+
+The layer defaults to `aarch64` → `arm64` and `x86_64` → `amd64`, systemd and
+plain OSTree, a usr-merged rootfs with one kernel release, and initramfs assets
+compatible with OSTree `prepare-root`. Set `INITRAMFS_IMAGE`; override
+`CHUNKED_BOOTC_KERNEL_IMAGE` or `CHUNKED_BOOTC_INITRAMFS` for different BSP
+artifact paths or compression. Other architectures need an explicit
+`CHUNKED_BOOTC_OCI_ARCH` and validation. The board's bootloader and install
+layout remain BSP-specific. Set `CHUNKED_BOOTC_KARGS` only for extra
+target-specific arguments. The stock Jetson recipe assembles a vendor Ubuntu
+rootfs rather than an OpenEmbedded rootfs, so it belongs in `meta-jetson-stock`.
 
 The layer was adapted from `yocto-poc/end-to-end-generic` in
 `hummingbird-ros2-poc` at `6008aa02201deb0276a3a679b378c05b698e881b`, with the
