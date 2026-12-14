@@ -3,19 +3,32 @@
 This handoff targets the **Jetson Orin Nano Developer Kit with NVMe**, the stock
 Jetson Linux **R39.2.1 / JetPack 7.2.1** image, and the `jetson-orin-nano-devkit-nvme`
 kas profile. Use these steps for that board and carrier; a different Orin module
-or carrier needs its own boot configuration and hardware validation.
+or carrier needs its own boot configuration and hardware validation. The older
+**Jetson Nano** (Tegra X1) is a different board and is outside this image's scope.
 
-**Status:** The Yocto build and the blank-disk install, upgrade, and rollback
-passed in ARM64 QEMU. A physical Jetson install has not been demonstrated.
-The build produces an OCI layout, not a flashable disk. Section 6 describes the
-remaining board-side integration and where to stop if it does not work.
+**Handover workflow:** Build the stock OCI with kas/BitBake in a local ARM64
+Linux VM, run the QEMU preflight in that same VM, then publish the verified OCI
+digest to a private registry for the physical-device test. This workflow can
+be completed without Tekton or EC2.
 
-## 1. Prepare the builder and hardware
+**Status:** The local stock Yocto build and blank-disk QEMU install, upgrade,
+and rollback passed. A separate Chunkah repack of an existing stock artifact
+passed the package and boot manifest comparisons; the verified local
+install and lifecycle runs used the unchunked stock images. Physical Jetson
+boot and Red Hat Edge Manager enrollment and updates remain unverified. The
+build produces an OCI layout. If the board does not
+already have a working Jetson bootc installation, start with [initial
+provisioning](#6-install-on-a-spare-nvme-and-integrate-the-jetson-boot-path).
+Use [Red Hat Edge Manager](#51-deploy-with-red-hat-edge-manager) for subsequent
+deployments to an enrolled bootc device.
 
-- Use a native ARM64 Linux builder (Fedora 43 was used for the verified runs,
-  inside an ARM64 Lima VM on a Mac). Use a Linux filesystem for builds and
-  Podman storage, with room for intermediate images, two OCI layouts, and a
-  QEMU disk; plan on at least 100 GiB free for a fresh build and test workspace.
+## 1. Prepare the local ARM64 build VM and Jetson hardware
+
+- Use a native ARM64 Linux VM on an ARM64 host. The verified runs used Fedora
+  43 in a Lima VM on an Apple Silicon Mac. Run the build and QEMU commands
+  inside the VM. Keep the checkout, NVIDIA inputs, build directories, Podman
+  storage, and QEMU disks on the VM's Linux filesystem, such as under its home
+  directory. Plan on at least 100 GiB free for a fresh build and test workspace.
 - Install the [Yocto host dependencies for your distribution](https://docs.yoctoproject.org/ref-manual/system-requirements.html)
   and [kas](https://kas.readthedocs.io/), plus Podman, Git, Skopeo, and `jq`.
   The builder account needs working rootless Podman (including subordinate
@@ -55,12 +68,12 @@ remaining board-side integration and where to stop if it does not work.
   stock hardware baseline on the existing OS. Defer the on-device bootc install
   and report the NVMe test as not run.
 
-## 2. Download, verify, and build
+## 2. Download, verify, and build in the local VM
 
 From the [JetPack 7.2.1 release page](https://developer.nvidia.com/embedded/jetpack/downloads/archive-7.2.1),
 download the ARM64 Sample Root Filesystem and Driver Package (BSP). Keep the
 original filenames and place both archives in `~/jetson-vendor-inputs-7.2.1`.
-Verify them on the builder:
+Verify them inside the VM:
 
 ```bash
 export JETSON_STOCK_INPUTS="$HOME/jetson-vendor-inputs-7.2.1"
@@ -72,8 +85,10 @@ EOF
 )
 ```
 
-From the repository root, run the following in Bash. Use a new location if the
-build directory already contains an artifact you want to keep.
+From the repository root inside the VM, run the following in Bash. Use a new
+location if the build directory already contains an artifact you want to keep.
+Keep the same shell for sections 3 and 5, or set the artifact paths and
+digests again before running those commands.
 
 ```bash
 set -euo pipefail
@@ -97,7 +112,7 @@ actual digest; rebuilds can have different digests. The recipe verifies the
 NVIDIA archive hashes and compares the resulting kernel, original initramfs,
 modules, firmware, and package versions with the BSP-applied baseline.
 
-## 3. Run a QEMU preflight and prepare image B
+## 3. Run the local QEMU preflight and prepare image B
 
 From the repository root, use a fresh output directory for each run:
 
@@ -131,6 +146,25 @@ The verified reference run used A
 and B `sha256:19acfce4a852ec072cdb83c4934a922583fafce269925aa0bd58dada9a6f8a19`.
 Use your own digests for the board test.
 
+### Expected QEMU results
+
+1. The install log must show a successful `bootc install to-filesystem`. The
+   harness must return zero and print `Stock-kernel QEMU SSH login and boot
+   verified: <digest-A>`. In `bootc-status.json`, confirm that A is **booted**
+   and has an OSTree deployment. In `guest-validation.log`, expect the stock
+   kernel, Jetson release, and read-only ext4 `/boot`. `jetpack-runtime.log`
+   should report `13020`, `92000`, and `101602` for CUDA, cuDNN, and TensorRT,
+   respectively; `container-runtime.log` should include `BOOTC_CONTAINER_OK`.
+2. The lifecycle run must print `Stock upgrade and rollback verified with
+   persistent /var: <digest-A> -> <digest-B> -> <digest-A>`. Save
+   `upgraded-b.json`, `rolled-back-a.json`, `upgrade.log`, and `rollback.log`.
+
+QEMU checks userspace, storage layout, and deployment mechanics. Use the
+physical-device checks below to validate the Tegra GPU and board I/O. If a
+future run uses the [optional Tekton pipeline](../README.md#openshift-tekton-pipeline)
+or a separate test host, transfer the exact OCI layouts over a private channel
+and verify their digests again before invoking the same harness.
+
 ## 4. Establish a stock baseline on the Orin
 
 1. Follow NVIDIA's [Orin Nano Quick Start](https://docs.nvidia.com/jetson/orin-nano-devkit/user-guide/latest/quick_start.html).
@@ -148,6 +182,12 @@ Use your own digests for the board test.
    using a compatible CUDA 13.2 toolkit. Run both on stock and save the output.
    Keep the binaries for the bootc test; the stock bootc profile includes selected
    runtime libraries and does not provide a full CUDA development environment.
+4. Record what actually works on stock with this hardware: Ethernet link and
+   negotiated speed, Wi-Fi if fitted, NVMe model/serial and free space, display
+   mode, camera model and capture pipeline, USB peripherals, and power mode and
+   temperatures under the GPU sample workload. Use the same power supply,
+   cooling, peripherals, and workload for the bootc test. Mark absent hardware
+   or tools as **not run**, rather than treating their absence as a driver failure.
 
 ## 5. Make image A available to the device
 
@@ -166,6 +206,82 @@ test "sha256:$(skopeo inspect --raw "docker://$image_ref" | sha256sum | cut -d '
 Also copy or make the local OCI layout available to the ARM64 install host for
 section 6. Do not include registry credentials, private keys, or NVIDIA source
 archives in the project handoff.
+
+### 5.1. Deploy with Red Hat Edge Manager
+
+Red Hat Edge Manager sets the desired OS image; the enrolled device's
+`flightctl-agent` pulls the image from the registry and applies the update via
+bootc. This path assumes a bootable, deployment-aware Jetson installation.
+An unmanaged stock JetPack install or a blank NVMe needs initial provisioning;
+Edge Manager does not install a Jetson EFI loader, flash QSPI, or fix DTB and
+overlay handoff. See Red Hat's guides for [building an agent-enabled bootc
+image](https://docs.redhat.com/en/documentation/red_hat_edge_manager/1.4/configure-proc_build_bootc_image),
+[provisioning physical devices](https://docs.redhat.com/en/documentation/red_hat_edge_manager/1.4/deploy-con_edge_mgr_provision_physical),
+and [updating a device OS](https://docs.redhat.com/en/documentation/red_hat_edge_manager/1.3/administer-con_updating_os_devices).
+Use the documentation version matching the deployed service.
+
+1. **Prepare the managed image pair.** The stock Ubuntu-based PoC does not
+   include `flightctl-agent` or an enrollment configuration. Red Hat's image
+   recipe uses a RHEL base; it does not establish agent compatibility or
+   support for this Jetson/Ubuntu combination. Confirm an ARM64 agent package
+   or integration compatible with the selected service release and the Jetson
+   userspace. Build the agent and its systemd integration into **both** A and B
+   so either deployment can report status. If agent-enabled A/B are derived
+   from stock, assign new digests and qualify that exact pair in QEMU and on
+   device. Provision the enrollment settings and trust material as documented
+   for the service, without baking device private keys, registry passwords, or
+   reusable enrollment credentials into the shared image. If the agent or
+   bootc OS mode cannot be verified, run the standalone hardware test and mark
+   managed validation **blocked**.
+2. **Publish immutable references.** Push and verify separate private tags
+   for A and B using section 5 (substitute the tested layout and its digest,
+   including any agent-enabled or Chunkah variant). Record the full repository
+   and digest for each. Use digest-pinned image references where accepted by
+   the installed Edge Manager release; otherwise use separate protected tags
+   and verify their digests before and after each rollout. Never move A's tag
+   for this managed test. Verify the board can resolve and reach the registry
+   and Edge Manager service, trusts both TLS chains, has synchronized time, and
+   that the agent's bootc pull context can authenticate to the registry. A pull
+   by an interactive user alone does not validate the agent's credentials.
+3. **Enroll the canary on A.** Provision and boot the Jetson on A if it is not
+   already running a suitable, enrolled A baseline. Confirm `bootc status`
+   reports A and complete the first-boot checks below. Use the web console to
+   approve that device's enrollment request; confirm its identity and that only
+   this board is selected by any test fleet. On the device, `systemctl
+   is-active flightctl-agent` should report `active`; inspect `sudo journalctl
+   -u flightctl-agent -b` for successful enrollment and status reports, and for
+   certificate, DNS, and authorization errors. From an authenticated management
+   workstation, save `flightctl get device/<device-name> -o yaml` and verify
+   `status.capabilities.osMode` is `bootc` on releases exposing that field.
+   Expect the device to be online and reporting the intended A image. Save
+   the device name, active digest and boot ID. Keep a serial console available
+   throughout. Disable competing scheduled `bootc` updates during the managed
+   test using the image integration documented for the selected release.
+4. **Roll out B.** Create the `/var` marker from section 7.4. In the console,
+   set the device's desired OS image to B (or update only its dedicated canary
+   fleet's template). This is the `spec.os.image` value on a standalone
+   device. Leave the desired image pointing at B while observing the agent
+   fetch/stage, reboot, and reconnect. Save the Edge Manager update history and
+   agent logs. Expected: device reports successful/current update and returns
+   online; boot ID changes; the **booted** digest is B; the marker and same
+   device identity survive; networking and the GPU sample pass. A desired or
+   staged image of B, or an online device still on A, does not pass.
+5. **Return to A.** Set the desired image back to the recorded A reference in
+   the same control plane. Confirm a new boot into A, a healthy agent reporting
+   from the same device, and the marker and GPU checks again. This is a managed
+   return to A. Test automatic health-triggered rollback separately only if
+   the image includes a configured and validated health integration such as
+   greenboot; see Red Hat's [rollback troubleshooting
+   guide](https://docs.redhat.com/en/documentation/red_hat_edge_manager/1.4/troubleshoot-con_rollback_troubleshooting).
+   If the board is unreachable or repeatedly attempts B, hold the rollout and
+   restore the known-good desired state before recovering locally. Otherwise
+   the agent can reapply B after a manual rollback.
+
+| Managed symptom | Check before retrying |
+| --- | --- |
+| No enrollment request | Check `flightctl-agent` startup logs, onboarding configuration, service DNS, TLS trust, clock, and outbound access. If a request is pending, confirm it belongs to the test board before approving. |
+| Device online, update never stages | Check that the device's effective desired image is B and that a fleet, approval policy, or rollout hold did not override it. Review the agent logs for registry auth, manifest architecture, digest, and available disk space. |
+| B stages, device boots A or stays offline | Inspect the previous boot's serial output and the installed BLS entries. If A came back, distinguish a health-triggered rollback from a loader that never booted B. If the agent is offline but board SSH works, check its service, identity and trust on the booted deployment. |
 
 ## 6. Install on a spare NVMe and integrate the Jetson boot path
 
@@ -207,6 +323,12 @@ run it against device storage; it creates its own virtual disk.
 
    The install imports the local OCI and records the registry tag for future
    upgrades. It does not install an EFI loader or configure NVIDIA firmware.
+   Expect exit status zero and at least one BLS entry with `linux`, `initrd`,
+   and `options` lines. Verify the kernel and initramfs files referenced by the
+   selected BLS entry exist on the test disk, and that its `ostree=` target and
+   root device match the test sysroot. Save the BLS entries, `lsblk -f`, and
+   `findmnt` output with the install log. A nonzero exit, missing initramfs, or
+   entries pointing at the stock recovery disk are install failures.
 3. **Integrate an EFI loader accepted by the board's UEFI policy.** Use the
    known-good NVIDIA boot as the reference for board DTB and overlay handoff,
    console, and board-specific kernel arguments. Have the loader discover the
@@ -236,42 +358,191 @@ successful `bootc install` alone does not pass the hardware boot test.
 
 ## 7. Verify the installed OS, GPU, and lifecycle
 
-On the running **bootc device**, capture these checks:
+### 7.1. Cold boot, storage, and OS identity
+
+Start from a full shutdown. Select the test NVMe in UEFI, capture serial from
+power-on through the login prompt, and log in with the provisioned account.
+Repeat once more from a full shutdown after the first successful install to
+check that UEFI still selects the intended boot entry. On each boot, save:
 
 ```bash
+date -u
+tr -d '\000' </proc/device-tree/model; printf '\n'
+tr '\000' '\n' </proc/device-tree/compatible
+uname -m
 uname -r
 head -n1 /etc/nv_tegra_release
+cat /proc/cmdline
+cat /proc/sys/kernel/random/boot_id
 systemctl is-active multi-user.target
 sudo bootc status --json | jq -er '.status.booted.image.imageDigest'
 sudo ostree admin status
-findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS /boot
-lsblk -f
-ip -br address
+findmnt -T / -o TARGET,SOURCE,FSTYPE,OPTIONS
+findmnt -T /sysroot -o TARGET,SOURCE,FSTYPE,OPTIONS
+findmnt -T /boot -o TARGET,SOURCE,FSTYPE,OPTIONS
+findmnt -T /var -o TARGET,SOURCE,FSTYPE,OPTIONS
+lsblk -o NAME,PKNAME,MODEL,SERIAL,SIZE,FSTYPE,UUID,PARTUUID,MOUNTPOINTS
+df -h /boot /var
+systemctl --failed --no-pager
+sudo journalctl -k -b --no-pager | grep -Ei 'Machine model|nvgpu|firmware|nvme|pcie|I/O error|EXT4-fs error'
+```
+
+| Check | Expected output or pass condition |
+| --- | --- |
+| Serial and login | UEFI selects the test SSD, the Tegra kernel starts, the initramfs mounts the NVMe sysroot, and an authenticated login is possible. No rescue shell or reboot loop. |
+| Board and architecture | Model/compatible strings match the stock Orin Nano baseline and carrier, with Tegra234 and `aarch64`. Record the actual strings; exact board identifiers vary by SKU and carrier. |
+| Kernel and release | `6.8.12-1021-tegra` and a release line containing `# R39 (release), REVISION: 2.1`. |
+| OS deployment | `multi-user.target` returns `active`; `ostree admin status` has a current deployment (`*`); the **booted** digest equals the intended A or B exactly. Save the full JSON as well as the extracted digest. |
+| Storage and boot arguments | Physical ext4 sysroot is on the approved test NVMe, identified by SSD serial and partition identifiers; `ostree=` points at the selected deployment. For the reference layout, `/boot` is backed by read-only ext4 in the running OS. `/var` is writable, with room for another deployment and test evidence. No NVMe timeout, unexpected reset, or filesystem I/O errors. |
+| Services | Required services are active; ideally `0 loaded units listed` for failed services. Record and explain any exceptions against the stock baseline. A failed agent, network, or test-critical service is a failure for that check. |
+
+For a failure before the kernel starts, capture the UEFI entry, Secure Boot
+state, and exact EFI error. For a failure after the kernel starts, capture the
+last serial messages, BLS entry, and DTB/overlay and root arguments. If the
+login works but the expected digest is wrong, check the booted disk and whether
+the loader followed the selected OSTree deployment. Keep the recovery disk
+unchanged while diagnosing.
+
+### 7.2. Verify packages, drivers, and GPU execution
+
+```bash
 dpkg-query -W nvidia-l4t-kernel nvidia-l4t-kernel-nvgpu \
   nvidia-l4t-firmware-nvgpu cuda-cudart-13-2 libcudnn9-cuda-13 tensorrt-libs
 dpkg --audit
-systemctl --failed --no-pager
-sudo journalctl -k -b | grep -Ei 'nvgpu|firmware|nvme'
+modinfo -F vermagic nvgpu
+modinfo -n nvgpu
 ```
 
-Expect `6.8.12-1021-tegra`, Jetson Linux R39.2.1, the digest for A, and the ext4
-NVMe deployment. Confirm device networking works and investigate any failed
-units against the stock baseline. Run the same `deviceQuery` and `vectorAdd`
-binaries from section 4. Require CUDA to enumerate the GPU and a GPU kernel to
-run successfully. Record any board I/O the project needs (such as camera or
-display) as a separate check.
+All packages should be installed and match the delivered package inventory.
+`dpkg --audit` should produce no output, and the first field of `vermagic`
+should match `uname -r`. `modinfo` verifies the file and kernel ABI; it does
+not prove the module initialized. For a full inventory comparison, capture
+the package list and the stock module and firmware checksums and symlinks
+using the same format as the build manifest:
 
-1. On A, write a marker: `printf 'orin-nvme-test\n' | sudo tee /var/bootc-handoff-marker`.
-2. On the builder, publish B to the **same** private tag using the `skopeo copy`
+```bash
+set -o pipefail
+dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' > packages-on-device.tsv
+find /usr/lib/modules /usr/lib/firmware -type f \
+  ! -path '/usr/lib/modules/*/vmlinuz' ! -path '/usr/lib/modules/*/initramfs.img' -print0 |
+  LC_ALL=C sort -z | xargs -0 sha256sum > modules-firmware-on-device.sha256
+find /usr/lib/modules /usr/lib/firmware -type l -printf '%p -> %l\n' |
+  LC_ALL=C sort >> modules-firmware-on-device.sha256
+```
+
+Compare `packages-on-device.tsv` with `packages.tsv` for the exact booted
+variant. Compare `modules-firmware-on-device.sha256` with the `/usr/lib/modules/`
+and `/usr/lib/firmware/` lines in its `boot-files.sha256`. Investigate
+unexplained differences. Check `/boot` against the BLS entry and install log:
+an installed `/boot` also contains deployment-specific files, so it is not a
+line-for-line comparison with the OCI's `/boot` inventory.
+
+Run the following Python 3 probe on the board:
+
+```python
+import ctypes as c
+
+cuda = c.CDLL("libcudart.so.13")
+runtime = c.c_int()
+devices = c.c_int()
+assert cuda.cudaRuntimeGetVersion(c.byref(runtime)) == 0
+assert runtime.value == 13020, runtime.value
+cudnn = c.CDLL("libcudnn.so.9")
+cudnn.cudnnGetVersion.restype = c.c_size_t
+cudnn_version = cudnn.cudnnGetVersion()
+assert cudnn_version == 92000, cudnn_version
+tensorrt_version = c.CDLL("libnvinfer.so.10").getInferLibVersion()
+assert tensorrt_version == 101602, tensorrt_version
+status = cuda.cudaGetDeviceCount(c.byref(devices))
+print(f"CUDA={runtime.value} cuDNN={cudnn_version} TensorRT={tensorrt_version}")
+print(f"cudaGetDeviceCount: status={status}, devices={devices.value}")
+assert status == 0 and devices.value >= 1, (status, devices.value)
+```
+
+Expected on the Orin Nano: `CUDA=13020 cuDNN=92000 TensorRT=101602`, then
+`cudaGetDeviceCount: status=0, devices=1` for the standard single-GPU kit.
+`status=100, devices=0` is expected on the QEMU guest without Tegra hardware;
+it fails the physical GPU check. Run `./deviceQuery` and `./vectorAdd` from
+section 4 as the intended workload user. `deviceQuery` should enumerate a
+Jetson GPU with compute capability **8.7** and report `Result = PASS`;
+`vectorAdd` should report `Test PASSED` after verifying the GPU-computed output.
+Both binaries should exit zero. Compare the driver log with stock and recheck
+`lsmod | grep '^nvgpu '` after CUDA initializes. If inference is in scope, run
+the same model, inputs, and precision on both systems and compare output and
+latency to the known-good result. Library version calls alone do not validate
+inference. Keep any clocks or power-mode changes out of the comparison unless
+they are recorded and applied to both test runs.
+
+### 7.3. Connectivity, storage write, and board I/O
+
+1. **Ethernet and management access.** Use `ip -br link`, `ip -br address`,
+   and `ip route` to confirm the intended port has carrier, an address, and the
+   required routes. Check `getent ahosts <registry-host>` and, if managed,
+   `getent ahosts <edge-manager-host>`. `curl -sS -o /dev/null -w '%{http_code}\n'
+   https://<registry-host>/v2/` should return `200`, or `401` for a reachable
+   authenticated registry before credentials are supplied. A TLS error,
+   missing route, or DNS failure is a failure. Verify a key-only SSH login from
+   a test workstation, verify time synchronization with `timedatectl status`
+   or the configured NTP client, and confirm connectivity again after reboot.
+   If Wi-Fi is required, run the same checks over Wi-Fi independently.
+2. **NVMe write/read and persistence.** Write a unique marker only under
+   `/var/lib` on the test installation. Save its SHA-256 and verify it after
+   power-off and after each lifecycle stage. Never benchmark by writing to the
+   raw block device. If throughput matters, use a disposable file on the test
+   filesystem and compare it to stock using the same SSD, slot, and workload.
+   Record free space and review the kernel log for new storage errors after
+   the workload and each reboot.
+3. **Optional board features.** For display, confirm the intended resolution
+   and refresh rate on the connected monitor and test an application if the
+   image is configured for graphical use; the default target is non-graphical.
+   For a required USB camera, identify it with `v4l2-ctl --list-devices` and
+   capture frames with the same format and resolution used on stock. For CSI,
+   use the matching sensor and its stock NVIDIA capture pipeline, verify the
+   DT overlay and actual frames, and save pipeline output. For USB storage,
+   identify the test device, mount it, and verify a known file's checksum.
+   For thermal or power requirements, run the same sustained GPU workload on
+   both images; collect `tegrastats` if available and compare throttling and
+   temperatures against the baseline. Record each required feature's result
+   separately, including hardware that was not fitted or exercised.
+
+### 7.4. Upgrade, rollback, and evidence
+
+On A, create the marker once as the test admin. Store the checksum and boot ID
+off-device; reuse the original checksum for every subsequent check:
+
+```bash
+sudo install -d -m 0755 /var/lib/jetson-bootc-handoff
+marker=/var/lib/jetson-bootc-handoff/persistence
+printf 'orin-nvme-test %s\n' "$(cat /proc/sys/kernel/random/boot_id)" | sudo tee "$marker"
+sha256sum "$marker"
+```
+
+On a managed device follow [section 5.1](#51-deploy-with-red-hat-edge-manager)
+for A → B → A. To test bootc directly, use a standalone device so that the agent
+does not compete with the test:
+
+1. On the builder, publish B to the **same** private tag using the `skopeo copy`
    command in section 5 with `artifact_b`. Verify the tag resolves to `digest_b`.
-3. On the device, run `sudo bootc upgrade` and check the staged digest with
-   `sudo bootc status`. Reboot, check that the **booted** digest is B, read
-   `/var/bootc-handoff-marker`, and repeat the GPU smoke test.
-4. Run `sudo bootc rollback`, reboot, and verify the **booted** digest is A and
-   the marker still reads `orin-nvme-test`. This rollback tests OS deployment
-   selection; it does not roll back Jetson QSPI firmware.
+2. On the device, run `sudo bootc upgrade`. Before reboot, `sudo bootc status`
+   should show A booted and B staged. After reboot the boot ID must differ and
+   the **booted** digest must equal B. Verify the original marker checksum and
+   repeat login, storage, network and GPU checks. Capture the boot and update
+   logs even if the board fails to return.
+3. Run `sudo bootc rollback` and inspect `sudo bootc status` to confirm A is the
+   next boot target before reboot. After reboot expect a new boot ID, A booted,
+   and the original marker checksum. Repeat the hardware checks. Rollback
+   selects an OS deployment; it does not roll back QSPI firmware or `/var`.
 
-Return the board/carrier and firmware details, source commit, A/B digests,
-stock and bootc serial logs, install log, per-boot `bootc status --json`, and
-GPU sample output. Report cold boot, GPU execution, upgrade, rollback, and
-`/var` persistence separately as pass, fail, or not run.
+Return a test record with one row per check, **pass**, **fail**, **blocked**, or
+**not run**, and evidence paths. At minimum include:
+
+| Milestone | Evidence to retain |
+| --- | --- |
+| Artifact and install | Commit, PipelineRun UID if applicable, A and B registry references and digests, variant (stock/repacked/agent-enabled), package and boot manifests, installer log, disk layout and BLS entries. |
+| Stock baseline and cold boot | Board/carrier/SKU, UEFI/QSPI version, Secure Boot state, SSD model/serial, peripherals, stock serial log, bootc serial logs, and cold-boot login result. |
+| Deployment and persistence | For each A → B → A stage: boot ID, full `bootc status --json`, `ostree admin status`, `/var` marker checksum, and per-boot kernel log. |
+| Workloads and connectivity | Runtime probe, CUDA sample output and exit codes, network and storage checks, plus each required peripheral or application result. |
+| Managed lifecycle | Edge Manager version, canary device identity, enrollment and update history, agent logs, desired references, and the matching booted digests. Record managed return to A and automatic rollback separately. |
+
+Redact tokens, auth files, private keys, and credentials from the evidence
+bundle before sharing it.
