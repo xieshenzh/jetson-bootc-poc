@@ -8,6 +8,9 @@ and JetPack userspace before integrating that approach into Yocto.
 
 ## Target workflow and remaining work
 
+For a step-by-step build, artifact handoff, and physical Orin Nano test procedure,
+see the [Jetson Orin Nano hardware test guide](docs/jetson-orin-hardware-test.md).
+
 1. **Build from the official NVIDIA inputs.** Verify NVIDIA's R39.2.1 ARM64
    sample rootfs and matching BSP, then apply the BSP with `apply_binaries.sh`.
    Preserve NVIDIA's stock kernel, matching modules, firmware, and existing
@@ -88,9 +91,9 @@ The lifecycle test requires `nc` on the builder and uses a temporary
 builder-loopback registry on port 5550.
 It checks the booted digest after installation, upgrade and rollback, and
 checks that a test file in `/var` survives both transitions.
-The local lifecycle exercise booted the earlier direct build, switched to the
-BitBake image via the loopback registry, and rolled back to the direct build.
-The expected digest and `/var` marker were present after both reboots.
+The local lifecycle exercise also passed between two BitBake stock images using
+`bootc upgrade` and `bootc rollback`. The expected digest and `/var` marker were
+present after both reboots.
 
 ## Direct-build experiments: JetPack 7.2.1
 
