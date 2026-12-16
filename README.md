@@ -69,6 +69,13 @@ CUDA, cuDNN, and TensorRT returned their expected version values; Podman ran
 the offline BusyBox container and Skopeo inspected the exported ARM64 archive.
 Several Jetson-specific services reported failures on the generic QEMU board.
 
+The [local ARM64 VM handover](docs/jetson-orin-hardware-test.md) includes
+the Chunkah repack and private publication steps. The Graviton Tekton build
+produced 12 Chunkah layers totaling 6,094,602,258 compressed bytes (down from
+6,294,349,173 bytes across six layers). The separate EC2 QEMU tester installed
+and booted the exact repacked artifact reported by Tekton:
+`sha256:d1f7738281abb550c0e6c8ccdc207226a62b738faf9716519ae3bc41546af7ce`.
+
 Run the smoke test against the resulting `image.oci`:
 
 ```sh
@@ -377,19 +384,22 @@ build and chunk the image. For OpenEmbedded rootfs images, reuse
 `meta-chunked-bootc` and select the installable `*-hybrid.oci` output (the
 `*-chunked.oci` output alone lacks the encapsulated OSTree base).
 
-Use the existing ROS2 project's `openshift/yocto-builder.Containerfile` and
-`openshift/phase4-builder-buildconfig.yaml` under
-`yocto-poc/bootc-chunked-inference/` to build `yocto-bootc-builder:5.2` where
-that toolchain meets your recipe's requirements. Supply the resulting image
-by digest. The worker must be able to run the **builder image**; the expected
-platform refers to the **target OCI image**. Recipes that execute target
-binaries may also require a matching worker architecture. Run BitBake as a
+Use the ROS2 project's `openshift/yocto-builder.Containerfile` under
+`yocto-poc/bootc-chunked-inference/` to build `yocto-bootc-builder:5.2` with
+Podman or with its OpenShift `phase4-builder-buildconfig.yaml`. Supply the
+resulting registry image by digest. The worker must be able to run the
+**builder image**; the expected platform refers to the **target OCI image**.
+Recipes that execute target binaries may also require a matching worker
+architecture. Run BitBake as a
 non-root user with writable Linux output/cache volumes and the container
 permissions required by your recipes' assembly tools.
 
-In a dedicated OpenShift Pipelines project, server-side dry-run and apply
-`tekton/yocto-bootc-task.yaml` and `tekton/pipeline.yaml`. For example, with
-this checkout staged at the root of `yocto-source`:
+In a dedicated Tekton namespace, server-side dry-run and apply
+`tekton/yocto-bootc-task.yaml` and `tekton/pipeline.yaml`. The example below
+assumes this checkout is staged at the root of `yocto-source` and uses multiple
+PVCs in one TaskRun. On upstream Tekton, that requires the `pipelineruns`
+coscheduling mode; with the default `workspaces` mode, use one PVC with a
+separate `subPath` directory for each workspace instead:
 
 ```yaml
 apiVersion: tekton.dev/v1
@@ -455,8 +465,48 @@ including Podman with build contexts and image mounts, `jq`, and provision
 for NVIDIA's rootful `apply_binaries.sh` step while BitBake runs as non-root.
 Confirm that nested Podman, noninteractive `sudo`, and device-node creation
 work under the dedicated build service account's approved pod security
-configuration. The ROS2 builder image by itself does not provide this
-stock BSP setup; the ARM64 builder and its pod setup still need validation.
+configuration. [`tekton/yocto-stock-builder.Containerfile`](tekton/yocto-stock-builder.Containerfile)
+extends the generic builder with those tools. Build the generic image on
+ARM64 with `--build-arg KAS_IMAGE=ghcr.io/siemens/kas/kas:5.2-debian-trixie`
+to get a base compatible with Podman 5, then build the stock extension with
+`--build-arg YOCTO_BUILDER_IMAGE=<generic-builder-image>`. Pass the pushed
+stock builder's digest to the PipelineRun.
+
+For a dedicated Kubernetes builder, scope the extra permissions to the stock
+build step. Run it as UID/GID `1001` with a writable Podman store for each of
+rootful (`/var/lib/containers/storage`) and rootless
+(`/home/builder/.local/share/containers/storage`) operation. Both stores can
+be per-pod `emptyDir` volumes on the node's Linux filesystem. A privileged
+step supports the nested device and mount operations. Copy the generic Task
+and Pipeline under stock-specific names and point the copied Pipeline's
+`taskRef` at the stock Task. Apply these additions to that Task's `spec`:
+
+```yaml
+volumes:
+  - name: rootful-store
+    emptyDir: {}
+  - name: rootless-store
+    emptyDir: {}
+steps:
+  - name: build
+    # Keep the generic build step's image, environment, and script.
+    securityContext:
+      privileged: true
+      runAsUser: 1001
+      runAsGroup: 1001
+    volumeMounts:
+      - name: rootful-store
+        mountPath: /var/lib/containers/storage
+      - name: rootless-store
+        mountPath: /home/builder/.local/share/containers/storage
+```
+
+Set `spec.taskRunTemplate.podTemplate.securityContext.fsGroup: 1001` in the
+stock PipelineRun so the build user can write its Podman store. Stage the
+checkout and archives with permissions for that user and make the output
+and cache directories writable. BitBake requires working unprivileged user
+namespaces for task network isolation; verify this on the worker, especially
+on Ubuntu hosts with AppArmor user-namespace restrictions.
 
 The earlier VM-delegating tasks are retained in
 [`tekton/ssh-pipeline.yaml`](tekton/ssh-pipeline.yaml) for existing callers.

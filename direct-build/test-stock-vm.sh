@@ -55,7 +55,10 @@ cleanup() {
         wait "$vm_pid" 2>/dev/null || true
     fi
     detach_disk
-    if [[ -n ${registry_id:-} ]]; then podman rm -f "$registry_id" >/dev/null; fi
+    if [[ -n ${registry_id:-} ]]; then
+        podman logs "$registry_id" >"$output/registry.log" 2>&1 || true
+        podman rm -f "$registry_id" >/dev/null
+    fi
 }
 trap cleanup EXIT
 

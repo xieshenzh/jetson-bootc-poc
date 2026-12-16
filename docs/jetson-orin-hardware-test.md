@@ -7,16 +7,16 @@ or carrier needs its own boot configuration and hardware validation. The older
 **Jetson Nano** (Tegra X1) is a different board and is outside this image's scope.
 
 **Handover workflow:** Build the stock OCI with kas/BitBake in a local ARM64
-Linux VM, run the QEMU preflight in that same VM, then publish the verified OCI
-digest to a private registry for the physical-device test. This workflow can
-be completed without Tekton or EC2.
+Linux VM, repack it with Chunkah, and boot the repacked layout in QEMU in that
+same VM. Publish the verified digest to a private registry for the physical
+device test. This workflow can be completed without Tekton or EC2.
 
-**Status:** The local stock Yocto build and blank-disk QEMU install, upgrade,
-and rollback passed. A separate Chunkah repack of an existing stock artifact
-passed the package and boot manifest comparisons; the verified local
-install and lifecycle runs used the unchunked stock images. Physical Jetson
-boot and Red Hat Edge Manager enrollment and updates remain unverified. The
-build produces an OCI layout. If the board does not
+**Status:** The local unchunked stock build, install, upgrade, and rollback
+passed. The exact Chunkah artifact from Tekton PipelineRun
+`jetson-stock-chunked-mr8xc` (`sha256:d1f7738281abb550c0e6c8ccdc207226a62b738faf9716519ae3bc41546af7ce`)
+passed a blank-NVMe QEMU install, authenticated SSH, and JetPack userspace
+checks on the separate EC2 tester. Physical Jetson boot and Red Hat Edge
+Manager enrollment and updates remain unverified. If the board does not
 already have a working Jetson bootc installation, start with [initial
 provisioning](#6-install-on-a-spare-nvme-and-integrate-the-jetson-boot-path).
 Use [Red Hat Edge Manager](#51-deploy-with-red-hat-edge-manager) for subsequent
@@ -30,7 +30,8 @@ deployments to an enrolled bootc device.
   storage, and QEMU disks on the VM's Linux filesystem, such as under its home
   directory. Plan on at least 100 GiB free for a fresh build and test workspace.
 - Install the [Yocto host dependencies for your distribution](https://docs.yoctoproject.org/ref-manual/system-requirements.html)
-  and [kas](https://kas.readthedocs.io/), plus Podman, Git, Skopeo, and `jq`.
+  and [kas](https://kas.readthedocs.io/), plus Git, Skopeo, `jq`, and Podman
+  with build contexts and `--mount type=image` support (verified with Podman 5.4.2 and 6.1.3).
   The builder account needs working rootless Podman (including subordinate
   UID/GID mappings) and `sudo -n podman` for the NVIDIA BSP installer. The build
   needs network access to fetch source, base images, and packages. Run kas as
@@ -68,7 +69,7 @@ deployments to an enrolled bootc device.
   stock hardware baseline on the existing OS. Defer the on-device bootc install
   and report the NVMe test as not run.
 
-## 2. Download, verify, and build in the local VM
+## 2. Download, verify, build, and repack in the local VM
 
 From the [JetPack 7.2.1 release page](https://developer.nvidia.com/embedded/jetpack/downloads/archive-7.2.1),
 download the ARM64 Sample Root Filesystem and Driver Package (BSP). Keep the
@@ -98,16 +99,23 @@ kas build kas/orin-nano-stock-7.2.1.yml 2>&1 | tee "$HOME/jetson-stock-build-a.l
 
 deploy_rel=tmp/deploy/images/jetson-orin-nano-devkit-nvme/jetson-stock-bootc
 artifact_a="$KAS_BUILD_DIR/$deploy_rel"
-digest_a=$(cat "$artifact_a/image.digest")
-test "sha256:$(skopeo inspect --raw "oci:$artifact_a/image.oci" | sha256sum | cut -d ' ' -f 1)" = "$digest_a"
+raw_digest_a=$(cat "$artifact_a/image.digest")
+test "sha256:$(skopeo inspect --raw "oci:$artifact_a/image.oci" | sha256sum | cut -d ' ' -f 1)" = "$raw_digest_a"
 skopeo inspect --config "oci:$artifact_a/image.oci" | jq -e '.os == "linux" and .architecture == "arm64"'
 test ! -s "$artifact_a/dpkg-audit.log"
-printf 'Verified image A: %s\n' "$digest_a"
+
+image_a="$artifact_a/chunked.oci"
+bash tekton/chunk-stock-image.sh "$artifact_a/image.oci" "$image_a" \
+  | tee "$artifact_a/chunkah.log"
+digest_a="sha256:$(skopeo inspect --raw "oci:$image_a" | sha256sum | cut -d ' ' -f 1)"
+printf '%s\n' "$digest_a" | tee "$artifact_a/chunked.digest"
 ```
 
 Hand over the Git commit, the build log, and the **entire** `jetson-stock-bootc/`
-deployment directory: `image.oci/` (including its blobs), `image.digest`, the
-package inventories, boot payload checksums, and `dpkg-audit.log`. Record the
+deployment directory: `image.oci/`, `chunked.oci/` (including their blobs),
+both digests, `chunkah.log`, the package inventories, boot payload checksums,
+and `dpkg-audit.log`. The repack script uses a digest-pinned Chunkah container
+and requires a new output directory. Record the
 actual digest; rebuilds can have different digests. The recipe verifies the
 NVIDIA archive hashes and compares the resulting kernel, original initramfs,
 modules, firmware, and package versions with the BSP-applied baseline.
@@ -117,7 +125,7 @@ modules, firmware, and package versions with the BSP-applied baseline.
 From the repository root, use a fresh output directory for each run:
 
 ```bash
-bash direct-build/test-stock-vm.sh "$artifact_a/image.oci" "$HOME/jetson-stock-qemu-a"
+bash direct-build/test-stock-vm.sh "$image_a" "$HOME/jetson-stock-qemu-a"
 ```
 
 Append `--shell` for an authenticated root terminal after the automated checks.
@@ -130,13 +138,18 @@ Verify B and make sure the manifest digests differ before testing both layouts:
   kas build kas/orin-nano-stock-7.2.1.yml 2>&1 | tee "$HOME/jetson-stock-build-b.log"
 )
 artifact_b="$HOME/jetson-stock-build-b/$deploy_rel"
-digest_b=$(cat "$artifact_b/image.digest")
-test "sha256:$(skopeo inspect --raw "oci:$artifact_b/image.oci" | sha256sum | cut -d ' ' -f 1)" = "$digest_b"
+raw_digest_b=$(cat "$artifact_b/image.digest")
+test "sha256:$(skopeo inspect --raw "oci:$artifact_b/image.oci" | sha256sum | cut -d ' ' -f 1)" = "$raw_digest_b"
 skopeo inspect --config "oci:$artifact_b/image.oci" | jq -e '.os == "linux" and .architecture == "arm64"'
 test ! -s "$artifact_b/dpkg-audit.log"
+image_b="$artifact_b/chunked.oci"
+bash tekton/chunk-stock-image.sh "$artifact_b/image.oci" "$image_b" \
+  | tee "$artifact_b/chunkah.log"
+digest_b="sha256:$(skopeo inspect --raw "oci:$image_b" | sha256sum | cut -d ' ' -f 1)"
+printf '%s\n' "$digest_b" | tee "$artifact_b/chunked.digest"
 test "$digest_a" != "$digest_b"
-bash direct-build/test-stock-vm.sh "$artifact_a/image.oci" \
-  "$HOME/jetson-stock-qemu-lifecycle" --lifecycle "$artifact_b/image.oci"
+bash direct-build/test-stock-vm.sh "$image_a" \
+  "$HOME/jetson-stock-qemu-lifecycle" --lifecycle "$image_b"
 ```
 
 The harness checks SSH login, the booted digest, the stock kernel, JetPack
@@ -157,7 +170,14 @@ Use your own digests for the board test.
    respectively; `container-runtime.log` should include `BOOTC_CONTAINER_OK`.
 2. The lifecycle run must print `Stock upgrade and rollback verified with
    persistent /var: <digest-A> -> <digest-B> -> <digest-A>`. Save
-   `upgraded-b.json`, `rolled-back-a.json`, `upgrade.log`, and `rollback.log`.
+   `upgraded-b.json`, `rolled-back-a.json`, and the upgrade and rollback logs.
+   The disposable registry's `registry.log` records the blob responses served
+   during the update.
+
+In the EC2 Chunkah test, the update fixture changed one small file. Bootc
+reported 11 layers already present and one needed (1.1 GB). The SSH session
+ended during the upgrade, so the registry byte count, boot into B, and
+rollback to A were not confirmed for the Chunkah pair.
 
 QEMU checks userspace, storage layout, and deployment mechanics. Use the
 physical-device checks below to validate the Tegra GPU and board I/O. If a
@@ -199,7 +219,7 @@ tag unchanged until the board has booted A:
 
 ```bash
 image_ref=registry.lab.example/jetson/stock:orin-test
-skopeo copy --preserve-digests "oci:$artifact_a/image.oci" "docker://$image_ref"
+skopeo copy --preserve-digests "oci:$image_a" "docker://$image_ref"
 test "sha256:$(skopeo inspect --raw "docker://$image_ref" | sha256sum | cut -d ' ' -f 1)" = "$digest_a"
 ```
 
@@ -522,7 +542,7 @@ for A → B → A. To test bootc directly, use a standalone device so that the a
 does not compete with the test:
 
 1. On the builder, publish B to the **same** private tag using the `skopeo copy`
-   command in section 5 with `artifact_b`. Verify the tag resolves to `digest_b`.
+   command in section 5 with `image_b`. Verify the tag resolves to `digest_b`.
 2. On the device, run `sudo bootc upgrade`. Before reboot, `sudo bootc status`
    should show A booted and B staged. After reboot the boot ID must differ and
    the **booted** digest must equal B. Verify the original marker checksum and
