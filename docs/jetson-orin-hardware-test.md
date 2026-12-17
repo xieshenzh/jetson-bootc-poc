@@ -120,6 +120,8 @@ and requires a new output directory. Record the
 actual digest; rebuilds can have different digests. The recipe verifies the
 NVIDIA archive hashes and compares the resulting kernel, original initramfs,
 modules, firmware, and package versions with the BSP-applied baseline.
+The package check allows the specific Noble `login` and `passwd` security
+updates documented in [Gaps and workarounds](nvidia-jetson-provenance.md#gaps-and-workarounds).
 
 ## 3. Run the local QEMU preflight and prepare image B
 
