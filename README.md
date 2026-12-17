@@ -10,6 +10,8 @@ and JetPack userspace before integrating that approach into Yocto.
 
 For a step-by-step build, artifact handoff, and physical Orin Nano test procedure,
 see the [Jetson Orin Nano hardware test guide](docs/jetson-orin-hardware-test.md).
+For the NVIDIA and OE4T inputs, references, and bootc workarounds, see
+[NVIDIA Jetson provenance and integration](docs/nvidia-jetson-provenance.md).
 
 1. **Build from the official NVIDIA inputs.** Verify NVIDIA's R39.2.1 ARM64
    sample rootfs and matching BSP, then apply the BSP with `apply_binaries.sh`.
