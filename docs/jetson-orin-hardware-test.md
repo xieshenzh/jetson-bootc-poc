@@ -15,7 +15,8 @@ device test. This workflow can be completed without Tekton or EC2.
 passed. The exact Chunkah artifact from Tekton PipelineRun
 `jetson-stock-chunked-mr8xc` (`sha256:d1f7738281abb550c0e6c8ccdc207226a62b738faf9716519ae3bc41546af7ce`)
 passed a blank-NVMe QEMU install, authenticated SSH, and JetPack userspace
-checks on the separate EC2 tester. Physical Jetson boot and Red Hat Edge
+checks on the separate EC2 tester. That tester also verified a Chunkah upgrade
+and rollback with persistent `/var`. Physical Jetson boot and Red Hat Edge
 Manager enrollment and updates remain unverified. If the board does not
 already have a working Jetson bootc installation, start with [initial
 provisioning](#6-install-on-a-spare-nvme-and-integrate-the-jetson-boot-path).
@@ -154,7 +155,7 @@ bash direct-build/test-stock-vm.sh "$image_a" \
 
 The harness checks SSH login, the booted digest, the stock kernel, JetPack
 userspace version calls, and the A → B → A sequence with `/var` persistence.
-The verified reference run used A
+The verified local unchunked reference run used A
 `sha256:9556bcec79aa7dd456b997c989ab609fb19445a56288fa24c344130f1547c234`
 and B `sha256:19acfce4a852ec072cdb83c4934a922583fafce269925aa0bd58dada9a6f8a19`.
 Use your own digests for the board test.
@@ -174,10 +175,16 @@ Use your own digests for the board test.
    The disposable registry's `registry.log` records the blob responses served
    during the update.
 
-In the EC2 Chunkah test, the update fixture changed one small file. Bootc
-reported 11 layers already present and one needed (1.1 GB). The SSH session
-ended during the upgrade, so the registry byte count, boot into B, and
-rollback to A were not confirmed for the Chunkah pair.
+In the EC2 Chunkah test, B added one small file to the stock image before
+repacking (TaskRun `jetson-chunkah-lifecycle-b-bvdtx`, manifest
+`sha256:dcaaf8d193f7066ab01c5b6590dc05851c1fb2ab4b2d36d2d6e68589f96dd404`).
+The tester booted A, upgraded and rebooted into B, then rolled back and rebooted
+into A. The `/var` marker survived both reboots. B shares 11 of 12 layer digests
+with A. The registry served exactly 1,086,017,481 bytes for the changed
+`ubuntu-userspace` layer, about 18% of B's 6,094,602,216 compressed layer bytes.
+This measures layer response bodies; manifest, config, and protocol overhead
+are separate. The tester retained the three boot status files, upgrade and
+rollback logs, registry log, and `transfer-bytes.json`.
 
 QEMU checks userspace, storage layout, and deployment mechanics. Use the
 physical-device checks below to validate the Tegra GPU and board I/O. If a
