@@ -180,6 +180,16 @@ of the two compressed OCI layers was reusable. The candidate needed
 6,292,550,571 new layer bytes. This is the baseline for the normalized builds
 with those same assembly settings.
 
+Assembling from the two independently prepared normalized vendor images
+reused the compressed vendor layer (one of two layers). The second image
+needed 3,242,122,649 new compressed layer bytes, 48.5% fewer than the
+unnormalized pair. The package and boot-file manifests matched; the second
+layer, image history, and vendor base annotations still differed.
+The second normalized image booted in ARM64 QEMU at the expected digest
+(`sha256:956e2c3ba8907f2d1b63e33d65cdf245d8f8c3cb11144eb88646ed3831639177`).
+SSH was ready after 94 seconds, and the JetPack library and offline container
+smoke checks passed.
+
 ### Probe direct export from the prepared filesystem
 
 The rootless Podman image mount exposes the finished filesystem, but a metadata
