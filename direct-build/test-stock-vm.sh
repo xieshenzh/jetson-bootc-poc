@@ -15,7 +15,6 @@ case "$mode" in
             exit 1
         fi
         update=$(realpath "${4:?Specify the update OCI layout}")
-        update_digest=$(python3 "$verifier" "$update" --platform linux/arm64)
         registry=127.0.0.1:5550
         guest_registry=10.0.2.100:5550
         image_ref=$guest_registry/jetson-stock:testing
@@ -23,7 +22,16 @@ case "$mode" in
         ;;
     *) printf 'Use --check, --shell, or --lifecycle UPDATE_OCI.\n' >&2; exit 2 ;;
 esac
-digest=$(python3 "$verifier" "$image" --platform linux/arm64)
+if [[ $mode == --lifecycle ]]; then
+    comparison=$(python3 "$verifier" "$image" --platform linux/arm64 --compare "$update")
+    read -r digest update_digest < <(python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+print(report["baseline"]["manifest_digest"], report["candidate"]["manifest_digest"])
+' <<<"$comparison")
+else
+    digest=$(python3 "$verifier" "$image" --platform linux/arm64)
+fi
 if [[ ${update_digest:-} == "$digest" ]]; then
     printf 'Lifecycle validation requires two distinct OCI digests.\n' >&2
     exit 2
@@ -33,8 +41,16 @@ if [[ ! $ssh_port =~ ^[1-9][0-9]{0,4}$ ]] || (( ssh_port < 1024 || ssh_port > 65
     printf 'QEMU_SSH_PORT must be between 1024 and 65535.\n' >&2
     exit 2
 fi
+boot_timeout=${QEMU_BOOT_TIMEOUT:-600}
+if [[ ! $boot_timeout =~ ^[1-9][0-9]{0,4}$ ]]; then
+    printf 'QEMU_BOOT_TIMEOUT must be a positive number of seconds (up to 99999).\n' >&2
+    exit 2
+fi
 mkdir -m 700 -- "$output"
 output=$(realpath "$output")
+if [[ $mode == --lifecycle ]]; then
+    printf '%s\n' "$comparison" >"$output/layer-comparison.json"
+fi
 firmware=${AARCH64_EFI_DIR:-/usr/share/edk2/aarch64}
 disk="$output/disk.raw"
 target="$output/target"
@@ -166,22 +182,26 @@ qemu-system-aarch64 -machine virt,acpi=off -accel tcg -cpu max -smp 4 -m 4G \
     -display none -monitor none -serial "file:$output/serial.log" >"$output/qemu.log" 2>&1 &
 vm_pid=$!
 
-guest() {
-    ssh -i "$output/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3 \
-        -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$output/known_hosts" \
-        -p "$ssh_port" "$@"
-}
+guest_ssh=(ssh -i "$output/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$output/known_hosts" -p "$ssh_port")
+guest() { "${guest_ssh[@]}" "$@"; }
 
 wait_for_boot() {
-    local previous=${1:-} current deadline=$((SECONDS + 240))
-    until current=$(guest -n root@127.0.0.1 'systemctl is-active --quiet multi-user.target && cat /proc/sys/kernel/random/boot_id' 2>"$output/ssh.log") && [[ $current != "$previous" ]]; do
+    local phase=$1 previous=${2:-} current start=$SECONDS deadline=$((SECONDS + boot_timeout))
+    printf 'Waiting for %s boot (up to %ss)\n' "$phase" "$boot_timeout"
+    until current=$(timeout 15 "${guest_ssh[@]}" -n root@127.0.0.1 \
+        'systemctl is-active --quiet multi-user.target && cat /proc/sys/kernel/random/boot_id' \
+        2>"$output/$phase-ssh.log") && [[ -n $current && $current != "$previous" ]]; do
         if ! kill -0 "$vm_pid" 2>/dev/null || (( SECONDS >= deadline )); then
-            guest -n root@127.0.0.1 'systemctl list-jobs; systemctl --failed' >"$output/systemd.log" 2>&1 || true
-            printf 'VM did not reach multi-user over SSH; see %s/{serial,qemu,ssh,systemd}.log\n' "$output" >&2
+            timeout 15 "${guest_ssh[@]}" -n root@127.0.0.1 'systemctl list-jobs; systemctl --failed' \
+                >"$output/$phase-systemd.log" 2>&1 || true
+            printf 'VM did not reach multi-user over SSH during %s; see %s/{serial,qemu,%s-ssh,%s-systemd}.log\n' \
+                "$phase" "$output" "$phase" "$phase" >&2
             exit 1
         fi
         sleep 3
     done
+    printf '%s\t%s\t%s\n' "$phase" "$current" "$((SECONDS - start))" >>"$output/boot-phases.tsv"
 }
 
 check_boot() {
@@ -202,10 +222,11 @@ reboot_guest() {
     local previous
     previous=$(guest -n root@127.0.0.1 cat /proc/sys/kernel/random/boot_id)
     guest -n root@127.0.0.1 systemctl --no-block reboot || [[ $? == 255 ]]
-    wait_for_boot "$previous"
+    wait_for_boot "$1" "$previous"
 }
 
-wait_for_boot
+printf 'phase\tboot_id\twait_seconds\n' >"$output/boot-phases.tsv"
+wait_for_boot install
 check_boot bootc-status "$digest"
 guest -n -tt root@127.0.0.1 'test -t 0 && test -t 1'
 guest -n root@127.0.0.1 'set -e; id; uname -r; cat /etc/nv_tegra_release
@@ -268,11 +289,11 @@ if [[ $mode == --lifecycle ]]; then
     guest -n root@127.0.0.1 curl -fsS --max-time 10 "http://$guest_registry/v2/" > /dev/null
     guest -n root@127.0.0.1 'printf "%s\n" persistence > /var/lib/bootc-poc-marker'
     guest -n root@127.0.0.1 bootc upgrade 2>&1 | tee "$output/upgrade.log"
-    reboot_guest
+    reboot_guest upgrade
     check_boot upgraded-b "$update_digest"
     [[ $(guest -n root@127.0.0.1 cat /var/lib/bootc-poc-marker) == persistence ]]
     guest -n root@127.0.0.1 bootc rollback 2>&1 | tee "$output/rollback.log"
-    reboot_guest
+    reboot_guest rollback
     check_boot rolled-back-a "$digest"
     [[ $(guest -n root@127.0.0.1 cat /var/lib/bootc-poc-marker) == persistence ]]
     printf 'Stock upgrade and rollback verified with persistent /var: %s -> %s -> %s\n' "$digest" "$update_digest" "$digest"

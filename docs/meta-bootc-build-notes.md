@@ -95,6 +95,81 @@ To smoke-test the candidate, pass `image-umoci.oci` to
 [`direct-build/test-stock-vm.sh`](../direct-build/test-stock-vm.sh) and use a
 new test output directory on disk-backed storage.
 
+### Check build and update reproducibility
+
+Build the stock target twice in separate build directories with the same
+NVIDIA archives and layer revisions. To test fresh container assembly, set
+`export BUILDAH_LAYERS = "false"` in BitBake's `local.conf` and use the
+builder's usual Podman store. On the Fedora builder, an alternate store in
+an ordinary home directory had incompatible SELinux labels and could not run
+the imported vendor image. Compare the two `packages.tsv` files as well: the
+stock build resolves some packages from live APT repositories. Then compare
+the deployed layouts:
+
+```sh
+python3 scripts/verify-bootc-oci.py /path/to/first/image.oci \
+    --platform linux/arm64 --compare /path/to/second/image.oci
+```
+
+The comparison verifies the stored OCI blobs in both layouts, then reports
+whether the manifest and config digests match, the ordered uncompressed
+layer digests recorded in the configs, and which config keys and manifest
+annotations changed. The candidate's new compressed layer bytes estimate the layer
+transfer assuming the baseline blobs are cached. Compare a Chunkah A/B pair
+separately; the QEMU lifecycle test records the estimate alongside bootc's
+actual upgrade log.
+
+In the earlier stock A/B pair, the package and boot-file manifests matched.
+Five of the six uncompressed stock layers differed. The two vendor base
+archives contained the same 190,211 paths, but every entry had different
+PAX access and change times, and 4,756 entries had different modification
+times. Of the 133,483 regular files in the vendor base archives, only
+`/var/log/dpkg.log` differed by content SHA-256. The OCI build history and
+temporary vendor base tag also differed. These differences make generated
+logs and archive metadata the first places to check when investigating
+clean-build reproducibility.
+
+For that pair, the stock layouts shared one of six compressed layer blobs
+and needed 6,281,014,887 new layer bytes. The Chunkah layouts shared nine
+of twelve and needed 117,704,545 new layer bytes, a 98.1% reduction for
+this pair. The unattended ARM64 QEMU run verified the expected A, B, and A
+booted digests and `/var` persistence. Bootc reported the same 117.7 MB for
+the upgrade; the respective waits for SSH readiness were 176, 147, and 141
+seconds. The outer 40-minute command timed out after the harness logged its
+final success, so the run did not produce a clean wrapper exit status.
+
+An isolated GNU tar trial produced byte-identical archives from two fixture
+trees with different build times and `dpkg.log` contents. It sorted the
+entries, omitted the build log and PAX access/change times, and clamped only
+modification times newer than a fixed cutoff. The fixture retained its older
+file timestamp, extended attribute, ACL, hardlink, and symlink. This tests
+archive normalization separately from Podman's generated image history and
+the later bootc assembly layers.
+
+Applying the same exclusions and timestamp cutoff to inventories of the
+earlier real vendor layers left 190,210 matching entries in the same order,
+including file hashes, ownership, permissions, link targets, and remaining
+PAX metadata. The cutoff was the existing stock image creation timestamp
+(`2026-10-20T11:54:31Z`); 4,755 modification times were clamped in each layer.
+A streaming rewrite of both archives yielded the same uncompressed layer
+digest (`sha256:51f327a11c551356d748f7cca12f4e0088679b3325c1acf94ab40823fb946bb9`).
+This demonstrates reproducibility of that layer after normalization; later
+layers and image metadata still need to be measured independently.
+
+### Probe direct export from the prepared filesystem
+
+The rootless Podman image mount exposes the finished filesystem, but a metadata
+probe found that it is unsuitable as a drop-in archive source. In the original
+stock base layer, `boot/Image` and a vendor DTB carried `container_file_t`
+SELinux labels with MCS categories. On the mount, both exposed the builder's
+`container_ro_file_t` label instead. Mounting a disposable writable container
+restored the `container_file_t` type but assigned a different MCS category.
+Both mounts exposed the root as mode `0555` instead of the archive's `0755`.
+A sample OCI layer exported with GNU tar and `umoci` from the read-only
+mount matched the kernel and DTB content hashes but captured those mode
+and SELinux differences. Keep the archive-streaming exporter until a direct
+source passes metadata parity.
+
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
 [oci-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-oci-image.bbclass

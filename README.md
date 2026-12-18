@@ -109,7 +109,11 @@ bash direct-build/test-stock-vm.sh /path/to/baseline/image.oci \
 The lifecycle test requires `nc` on the builder and uses a temporary
 builder-loopback registry on port 5550.
 It checks the booted digest after installation, upgrade and rollback, and
-checks that a test file in `/var` survives both transitions.
+checks that a test file in `/var` survives both transitions. Each boot has a
+10-minute SSH deadline by default (`QEMU_BOOT_TIMEOUT` overrides it in
+seconds). The output includes `boot-phases.tsv`, per-phase SSH diagnostics,
+`layer-comparison.json` for OCI blob reuse, and `upgrade.log` for bootc's
+actual layer transfer.
 The local lifecycle exercise also passed between two BitBake stock images using
 `bootc upgrade` and `bootc rollback`. The expected digest and `/var` marker were
 present after both reboots.
