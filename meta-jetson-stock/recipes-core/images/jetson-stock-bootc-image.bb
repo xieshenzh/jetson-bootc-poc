@@ -17,6 +17,7 @@ JETSON_STOCK_INPUTS ?= ""
 JETSON_STOCK_SAMPLE = "${JETSON_STOCK_INPUTS}/Tegra_Linux_Sample-Root-Filesystem_R${L4T_VERSION}_aarch64.tbz2"
 JETSON_STOCK_BSP = "${JETSON_STOCK_INPUTS}/${L4T_BSP_PREFIX}_Linux_R${L4T_VERSION}_aarch64.tbz2"
 JETSON_STOCK_SCRIPTS = "${JETSON_STOCK_LAYERDIR}/../direct-build"
+JETSON_STOCK_OCI_VERIFY = "${JETSON_STOCK_LAYERDIR}/../scripts/verify-bootc-oci.py"
 
 # The NVIDIA installer and Ubuntu package operations run on a native ARM64
 # builder. The build scripts verify NVIDIA's published archive hashes and
@@ -66,11 +67,14 @@ addtask assemble after do_unpack before do_deploy
 SSTATE_SKIP_CREATION = "1"
 RM_WORK_EXCLUDE += "${PN}"
 
+do_deploy[file-checksums] += "${JETSON_STOCK_OCI_VERIFY}:True"
 do_deploy() {
     image="${WORKDIR}/stock-build/image"
     artifact="${DEPLOYDIR}/jetson-stock-bootc"
     install -d "$artifact"
     ln "$image/image.digest" "$image/"*.tsv "$image/"*.sha256 "$image/dpkg-audit.log" "$artifact/"
     cp -al "$image/orin-stock.oci" "$artifact/image.oci"
+    python3 "${JETSON_STOCK_OCI_VERIFY}" "$artifact/image.oci" --platform linux/arm64 \
+        --expected-digest "$(cat "$artifact/image.digest")" --report "$artifact/image-artifact.json"
 }
 addtask deploy before do_build

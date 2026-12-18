@@ -100,22 +100,20 @@ kas build kas/orin-nano-stock-7.2.1.yml 2>&1 | tee "$HOME/jetson-stock-build-a.l
 
 deploy_rel=tmp/deploy/images/jetson-orin-nano-devkit-nvme/jetson-stock-bootc
 artifact_a="$KAS_BUILD_DIR/$deploy_rel"
-raw_digest_a=$(cat "$artifact_a/image.digest")
-test "sha256:$(skopeo inspect --raw "oci:$artifact_a/image.oci" | sha256sum | cut -d ' ' -f 1)" = "$raw_digest_a"
-skopeo inspect --config "oci:$artifact_a/image.oci" | jq -e '.os == "linux" and .architecture == "arm64"'
 test ! -s "$artifact_a/dpkg-audit.log"
 
 image_a="$artifact_a/chunked.oci"
 bash tekton/chunk-stock-image.sh "$artifact_a/image.oci" "$image_a" \
   | tee "$artifact_a/chunkah.log"
-digest_a="sha256:$(skopeo inspect --raw "oci:$image_a" | sha256sum | cut -d ' ' -f 1)"
+digest_a=$(python3 scripts/verify-bootc-oci.py "$image_a" --platform linux/arm64 \
+  --report "$artifact_a/chunked-artifact.json")
 printf '%s\n' "$digest_a" | tee "$artifact_a/chunked.digest"
 ```
 
 Hand over the Git commit, the build log, and the **entire** `jetson-stock-bootc/`
 deployment directory: `image.oci/`, `chunked.oci/` (including their blobs),
-both digests, `chunkah.log`, the package inventories, boot payload checksums,
-and `dpkg-audit.log`. The repack script uses a digest-pinned Chunkah container
+both digests and JSON artifact reports, `chunkah.log`, the package inventories,
+boot payload checksums, and `dpkg-audit.log`. The repack script uses a digest-pinned Chunkah container
 and requires a new output directory. Record the
 actual digest; rebuilds can have different digests. The recipe verifies the
 NVIDIA archive hashes and compares the resulting kernel, original initramfs,
@@ -125,7 +123,9 @@ updates documented in [Gaps and workarounds](nvidia-jetson-provenance.md#gaps-an
 
 ## 3. Run the local QEMU preflight and prepare image B
 
-From the repository root, use a fresh output directory for each run:
+From the repository root, use a fresh output directory on a disk-backed Linux
+filesystem for each run. On Fedora, `/tmp` is typically a memory-backed `tmpfs`
+and can fill while bootc unpacks the image into the sparse test disk.
 
 ```bash
 bash direct-build/test-stock-vm.sh "$image_a" "$HOME/jetson-stock-qemu-a"
@@ -141,14 +141,12 @@ Verify B and make sure the manifest digests differ before testing both layouts:
   kas build kas/orin-nano-stock-7.2.1.yml 2>&1 | tee "$HOME/jetson-stock-build-b.log"
 )
 artifact_b="$HOME/jetson-stock-build-b/$deploy_rel"
-raw_digest_b=$(cat "$artifact_b/image.digest")
-test "sha256:$(skopeo inspect --raw "oci:$artifact_b/image.oci" | sha256sum | cut -d ' ' -f 1)" = "$raw_digest_b"
-skopeo inspect --config "oci:$artifact_b/image.oci" | jq -e '.os == "linux" and .architecture == "arm64"'
 test ! -s "$artifact_b/dpkg-audit.log"
 image_b="$artifact_b/chunked.oci"
 bash tekton/chunk-stock-image.sh "$artifact_b/image.oci" "$image_b" \
   | tee "$artifact_b/chunkah.log"
-digest_b="sha256:$(skopeo inspect --raw "oci:$image_b" | sha256sum | cut -d ' ' -f 1)"
+digest_b=$(python3 scripts/verify-bootc-oci.py "$image_b" --platform linux/arm64 \
+  --report "$artifact_b/chunked-artifact.json")
 printf '%s\n' "$digest_b" | tee "$artifact_b/chunked.digest"
 test "$digest_a" != "$digest_b"
 bash direct-build/test-stock-vm.sh "$image_a" \
@@ -228,6 +226,7 @@ tag unchanged until the board has booted A:
 
 ```bash
 image_ref=registry.lab.example/jetson/stock:orin-test
+python3 scripts/verify-bootc-oci.py "$image_a" --platform linux/arm64 --expected-digest "$digest_a"
 skopeo copy --preserve-digests "oci:$image_a" "docker://$image_ref"
 test "sha256:$(skopeo inspect --raw "docker://$image_ref" | sha256sum | cut -d ' ' -f 1)" = "$digest_a"
 ```
@@ -550,8 +549,8 @@ On a managed device follow [section 5.1](#51-deploy-with-red-hat-edge-manager)
 for A → B → A. To test bootc directly, use a standalone device so that the agent
 does not compete with the test:
 
-1. On the builder, publish B to the **same** private tag using the `skopeo copy`
-   command in section 5 with `image_b`. Verify the tag resolves to `digest_b`.
+1. On the builder, repeat the verification and publication commands in section 5
+   with `image_b` and `digest_b`, using the **same** private tag.
 2. On the device, run `sudo bootc upgrade`. Before reboot, `sudo bootc status`
    should show A booted and B staged. After reboot the boot ID must differ and
    the **booted** digest must equal B. Verify the original marker checksum and
@@ -567,7 +566,7 @@ Return a test record with one row per check, **pass**, **fail**, **blocked**, or
 
 | Milestone | Evidence to retain |
 | --- | --- |
-| Artifact and install | Commit, PipelineRun UID if applicable, A and B registry references and digests, variant (stock/repacked/agent-enabled), package and boot manifests, installer log, disk layout and BLS entries. |
+| Artifact and install | Commit, PipelineRun UID if applicable, A and B registry references and digests, variant (stock/repacked/agent-enabled), artifact reports, package and boot manifests, installer log, disk layout and BLS entries. |
 | Stock baseline and cold boot | Board/carrier/SKU, UEFI/QSPI version, Secure Boot state, SSD model/serial, peripherals, stock serial log, bootc serial logs, and cold-boot login result. |
 | Deployment and persistence | For each A → B → A stage: boot ID, full `bootc status --json`, `ostree admin status`, `/var` marker checksum, and per-boot kernel log. |
 | Workloads and connectivity | Runtime probe, CUDA sample output and exit codes, network and storage checks, plus each required peripheral or application result. |

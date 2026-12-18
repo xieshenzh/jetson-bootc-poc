@@ -4,6 +4,7 @@ set -euo pipefail
 image=$(realpath "${1:?Specify the orin-stock OCI layout}")
 output=${2:?Specify a new test output directory}
 mode=${3:---check}
+verifier=$(dirname -- "${BASH_SOURCE[0]}")/../scripts/verify-bootc-oci.py
 image_ref=localhost/jetson-stock:testing
 disk_size=24G
 case "$mode" in
@@ -14,8 +15,7 @@ case "$mode" in
             exit 1
         fi
         update=$(realpath "${4:?Specify the update OCI layout}")
-        update_digest=$(skopeo inspect --raw "oci:$update" | sha256sum)
-        update_digest=sha256:${update_digest%% *}
+        update_digest=$(python3 "$verifier" "$update" --platform linux/arm64)
         registry=127.0.0.1:5550
         guest_registry=10.0.2.100:5550
         image_ref=$guest_registry/jetson-stock:testing
@@ -23,8 +23,7 @@ case "$mode" in
         ;;
     *) printf 'Use --check, --shell, or --lifecycle UPDATE_OCI.\n' >&2; exit 2 ;;
 esac
-digest=$(skopeo inspect --raw "oci:$image" | sha256sum)
-digest=sha256:${digest%% *}
+digest=$(python3 "$verifier" "$image" --platform linux/arm64)
 if [[ ${update_digest:-} == "$digest" ]]; then
     printf 'Lifecycle validation requires two distinct OCI digests.\n' >&2
     exit 2

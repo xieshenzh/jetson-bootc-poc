@@ -12,6 +12,8 @@ For a step-by-step build, artifact handoff, and physical Orin Nano test procedur
 see the [Jetson Orin Nano hardware test guide](docs/jetson-orin-hardware-test.md).
 For the NVIDIA and OE4T inputs, references, and bootc workarounds, see
 [NVIDIA Jetson provenance and integration](docs/nvidia-jetson-provenance.md).
+For the upstream build comparison and a proposed exporter experiment with the
+same NVIDIA inputs, see [What we learned from meta-bootc](docs/meta-bootc-build-notes.md).
 
 1. **Build from the official NVIDIA inputs.** Verify NVIDIA's R39.2.1 ARM64
    sample rootfs and matching BSP, then apply the BSP with `apply_binaries.sh`.
@@ -55,7 +57,8 @@ through the official BSP installer and Debian packages. The BitBake target
 reuses the direct-build bootc assembly and checks; it does not run the generic
 OpenEmbedded image recipe or rebuild NVIDIA's kernel.
 
-The OCI layout, digest, and verification manifests are under
+The build writes the OCI layout, `image.digest`, `image-artifact.json`, and
+verification manifests to
 `build/tmp/deploy/images/jetson-orin-nano-devkit-nvme/jetson-stock-bootc/`.
 The verified BitBake build produced ARM64 manifest digest
 `sha256:9556bcec79aa7dd456b997c989ab609fb19445a56288fa24c344130f1547c234`.
@@ -442,10 +445,22 @@ spec:
 For another project, stage its checkout in `source` and bind this repository
 at `build-tools`. Reuse the same Task via `taskRef` in a Pipeline. A later
 task can mount the same output workspace and consume the `oci-layout` and
-`image-digest` results for publication or install validation. The layout path
-is relative to that workspace; the build task checks the platform and bootc
-label before returning the manifest digest. Board install and lifecycle
-checks belong in the consuming pipeline.
+`image-digest` results for publication or install validation. The `artifact-report`
+result points to `image-artifact.json`. Both paths are relative to the output
+workspace. The build task checks the platform and bootc label and verifies the
+SHA-256 and size of the manifest, config, and every layer before writing these
+results. The report records the layout path relative to the report, manifest
+digest, platform, layer count, and total stored layer bytes. The selected layout
+must contain one image manifest. Board install and lifecycle checks belong in
+the consuming pipeline.
+
+To verify a transferred layout against its recorded manifest digest before
+installing or copying it to a private registry, run:
+
+```sh
+python3 scripts/verify-bootc-oci.py /path/to/image.oci \
+    --platform linux/arm64 --expected-digest "$expected_digest"
+```
 
 ### Stock Jetson build in Tekton
 
@@ -457,7 +472,8 @@ Keep `expected-platform: linux/arm64`. Bind a dedicated PVC containing the
 two official archives at its root to the optional `inputs` workspace. For a
 Chunkah repack, set `oci-transform` to `tekton/chunk-stock-image.sh`. The
 pipeline retains the original BitBake output and reports the digest of the
-repacked layout. Use that digest for the EC2 install test.
+repacked layout in `image-artifact.json`; `source-image.digest` records the
+original digest. Use the repacked digest for the EC2 install test.
 
 Schedule the stock build on a native ARM64 worker (set
 `spec.taskRunTemplate.podTemplate.nodeSelector.kubernetes.io/arch: arm64` in
@@ -541,6 +557,16 @@ It takes the OCI architecture from the target, uses BitBake's deployed
 kernel/initramfs names, and keeps test-specific policy out of the shared
 defaults. The inference layer's OSTree slot-repair and privileged installer
 scripts were specific to the old demo's storage and boot path.
+
+Rob Woolley's [OEROS container build](https://github.com/oerosproject/meta-oeros/blob/92b22c3f1d8bb925a419c46fa824a726bd4a3f5d/docs/containers.md)
+uses `meta-virtualization`'s `image-oci` to build layered application images and
+writes publication metadata alongside their OCI layouts. The Jetson build
+adopts the sidecar pattern for verification and private handoff. Woolley's
+[meta-bootc](https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/README.md)
+pairs a bootc 1.16.4 OCI update image with a separate bootable UEFI WIC disk
+and runs OEQA on QEMU and Raspberry Pi. The Jetson VM harness installs the
+exported OCI itself so it can verify the exact digest booted across install,
+upgrade, and rollback with the stock BSP and its bootc initramfs.
 
 This repository contains build metadata and scripts; NVIDIA binaries are
 fetched by the BSP recipes. Review the licenses of the selected BSP release

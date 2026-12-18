@@ -52,3 +52,5 @@ spec:
       value: $(tasks.yocto-build.results.oci-layout)
     - name: image-digest
       value: $(tasks.yocto-build.results.image-digest)
+    - name: artifact-report
+      value: $(tasks.yocto-build.results.artifact-report)

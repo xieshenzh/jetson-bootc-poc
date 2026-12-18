@@ -22,7 +22,7 @@ spec:
     - name: source
       description: Staged Yocto project checkout at the required revision.
     - name: build-tools
-      description: Checkout containing tekton/yocto-build.sh; can be the same checkout as source.
+      description: Checkout containing the Tekton build script and OCI verifier; can be the same checkout as source.
       readOnly: true
     - name: output
       description: Persistent workspace for per-attempt build directories and OCI layouts.
@@ -38,6 +38,8 @@ spec:
       description: Verified OCI layout path relative to the output workspace.
     - name: image-digest
       description: SHA-256 digest of the selected OCI manifest.
+    - name: artifact-report
+      description: Path to the verified image report relative to the output workspace.
   steps:
     - name: build
       image: $(params.yocto-builder-image)
@@ -67,6 +69,8 @@ spec:
           value: $(results.oci-layout.path)
         - name: DIGEST_RESULT
           value: $(results.image-digest.path)
+        - name: REPORT_RESULT
+          value: $(results.artifact-report.path)
       script: |
         #!/usr/bin/env bash
         set -euo pipefail
@@ -113,19 +117,10 @@ spec:
                 exit 1
             fi
         fi
-        skopeo inspect --config "oci:$layout" | python3 -c '
-        import json, sys
-
-        image = json.load(sys.stdin)
-        platform = "/".join((image["os"], image["architecture"]))
-        if sys.argv[1].count("/") == 2 and image.get("variant"):
-            platform += "/" + image["variant"]
-        if platform != sys.argv[1]:
-            sys.exit(f"Expected {sys.argv[1]}, found {platform}")
-        if (image.get("config", {}).get("Labels") or {}).get("containers.bootc") != "1":
-            sys.exit("OCI image does not declare containers.bootc=1")
-        ' "$EXPECTED_PLATFORM"
-        digest=$(oci_manifest_digest "$layout")
+        report="$run_dir/image-artifact.json"
+        digest=$(python3 "$BUILD_TOOLS/scripts/verify-bootc-oci.py" "$layout" \
+            --platform "$EXPECTED_PLATFORM" --report "$report")
         printf '%s\n' "$digest" > "$run_dir/image.digest"
         printf '%s' "${layout#"$OUTPUT/"}" > "$LAYOUT_RESULT"
         printf '%s' "$digest" > "$DIGEST_RESULT"
+        printf '%s' "${report#"$OUTPUT/"}" > "$REPORT_RESULT"

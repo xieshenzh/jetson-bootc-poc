@@ -69,7 +69,8 @@ case "$operation" in
             done
             image="$deploy/$target-hybrid.oci"
         fi
-        digest=$(oci_manifest_digest "$image")
+        digest=$(python3 "$checkout/scripts/verify-bootc-oci.py" "$image" --platform linux/arm64 \
+            --report "$output/image-artifact.json")
         printf '%s\n' "$digest" > "$output/image.digest"
         printf 'Yocto artifact: %s (%s)\n' "$image" "$digest"
         ;;
