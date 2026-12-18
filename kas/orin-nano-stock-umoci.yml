@@ -1,0 +1,26 @@
+header:
+  version: 16
+  includes:
+    - kas/orin-nano-stock-7.2.1.yml
+
+repos:
+  meta-openembedded:
+    url: https://github.com/openembedded/meta-openembedded.git
+    branch: wrynose
+    commit: e720cf76b3437f106682805e21e9dfcd0558d6ea
+    layers:
+      meta-oe:
+      meta-networking:
+      meta-filesystems:
+      meta-python:
+  meta-virtualization:
+    # Wrynose mirror providing the umoci-native recipe.
+    url: https://github.com/ni/meta-virtualization.git
+    branch: nilrt/master/wrynose
+    commit: 2fca6c8a284d104d5bf4c03241e9cd4fe49c7d26
+
+local_conf_header:
+  jetson_stock_umoci: |
+    JETSON_STOCK_UMOCI_COMPARE = "1"
+    # Only the native OCI tool is needed; the target distro is unchanged.
+    SKIP_META_VIRT_SANITY_CHECK = "1"

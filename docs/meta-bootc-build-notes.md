@@ -45,33 +45,55 @@ resumed from the same disk after the first reboot exceeded the SSH deadline.
 For that pair of Chunkah images, bootc reused 9 of 12 layers and needed
 117.7 MB for the other three. Physical Orin provisioning remains unverified.
 
-## Proposed improvement: compare OCI exporters with identical inputs
+## Compare OCI exporters with identical inputs
 
 The stock recipe currently uses [`direct-build/build-image.sh`](../direct-build/build-image.sh)
 to prepare the bootc image in Podman and `podman push` to export it. BitBake
-hosts the workflow, but the exporter itself uses Podman storage. Take the
-finished filesystem from that same build and compare two export paths:
+hosts the workflow, but the exporter itself uses Podman storage. The opt-in
+profile takes the finished filesystem from that same build and produces both
+exports:
 
-1. Keep the current Podman export as the reference. For the candidate, stage
-   the same finished filesystem in an opt-in BitBake export task and use
-   `umoci-native` to write the OCI layout. `image-oci` is designed around
-   `${IMAGE_ROOTFS}`; the stock assembly recipe supplies a vendor filesystem
-   instead, so first prove that the staging step preserves its metadata before
-   deciding whether to inherit the class or reuse only its export method.
-2. Hold bootc, OSTree, and Chunkah versions and settings constant. Compare
-   the unpacked trees for file bytes, numeric owners and groups, modes, links,
-   and extended attributes (including capabilities). Reuse the stock package
-   and BSP checks and compare the OCI runtime configuration. Expect different
-   manifest digests if tar encoding or layer boundaries change.
-3. Install and boot the candidate OCI in QEMU, then verify upgrade and rollback
-   by digest and check `/var` persistence. Compare build time, export size, and
-   update layer reuse for the same A/B pair, with Chunkah evaluated separately
-   from the exporter. Use the physical Orin test to validate the candidate
-   before making it the default.
+```sh
+export JETSON_STOCK_INPUTS="$HOME/jetson-vendor-inputs-7.2.1"
+kas build kas/orin-nano-stock-umoci.yml
+```
 
-This isolates the method change to OCI packaging. It also shows which Podman
-dependency the candidate can remove: the final export can move into BitBake’s
-native toolchain, while the current NVIDIA preparation still needs Podman.
+On the same ARM64 Linux builder as the stock profile, budget space for the
+extra OCI layout and the native tool build. The comparison task uses the
+pinned `umoci-native` recipe from `meta-virtualization` to package the original
+layer archives into a new gzip-compressed layout. It checks that their
+uncompressed SHA-256 digests match in order and reuses the exact reference
+OCI config, including history. The archives are streamed without extracting
+files, so whiteouts, ownership, links, ACLs, and extended attributes stay
+intact. A trial unpacking the stock image in the rootless Podman namespace
+skipped `security.selinux` attributes. Comparing two trees unpacked that way
+would miss the loss.
+
+This first comparison isolates the native OCI writer and compression from
+filesystem assembly and layering. It still uses Podman to supply the reference
+layer archives. Exporting directly from the prepared vendor rootfs is a
+separate step once we have a way to capture it with all its metadata intact.
+`image-oci` expects a regular OpenEmbedded `${IMAGE_ROOTFS}`.
+
+The normal deploy directory contains both the Podman `image.oci` and the
+candidate `image-umoci.oci`, with `image-umoci.digest` and
+`image-umoci-artifact.json` for the candidate. Compression can change the
+manifest digest and stored size; layer count and layer contents stay the same.
+Chunkah is a separate step. The standard stock profile continues to build the
+Podman layout.
+
+On one existing ARM64 stock build, the BitBake export and deploy tasks
+reproduced the standalone `umoci` 0.6.0 trial's manifest digest. Both trials
+used the existing assembly output and preserved all six uncompressed layer
+digests and the exact OCI config. The candidate stored 6,321,120,182 bytes of
+layers versus 6,293,570,566 bytes with Podman (0.44% larger).
+The ARM64 QEMU smoke test booted the candidate's exact digest using the stock
+`6.8.12-1021-tegra` kernel, checked the JetPack library versions, and ran an
+offline BusyBox container. Physical Orin boot remains unverified.
+
+To smoke-test the candidate, pass `image-umoci.oci` to
+[`direct-build/test-stock-vm.sh`](../direct-build/test-stock-vm.sh) and use a
+new test output directory on disk-backed storage.
 
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass

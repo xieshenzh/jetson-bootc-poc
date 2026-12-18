@@ -18,6 +18,7 @@ JETSON_STOCK_SAMPLE = "${JETSON_STOCK_INPUTS}/Tegra_Linux_Sample-Root-Filesystem
 JETSON_STOCK_BSP = "${JETSON_STOCK_INPUTS}/${L4T_BSP_PREFIX}_Linux_R${L4T_VERSION}_aarch64.tbz2"
 JETSON_STOCK_SCRIPTS = "${JETSON_STOCK_LAYERDIR}/../direct-build"
 JETSON_STOCK_OCI_VERIFY = "${JETSON_STOCK_LAYERDIR}/../scripts/verify-bootc-oci.py"
+JETSON_STOCK_UMOCI_COMPARE ?= "0"
 
 # The NVIDIA installer and Ubuntu package operations run on a native ARM64
 # builder. The build scripts verify NVIDIA's published archive hashes and
@@ -62,6 +63,19 @@ do_assemble() {
 }
 addtask assemble after do_unpack before do_deploy
 
+# Repack the checked Podman layout from this build so both exporters see
+# exactly the same NVIDIA and bootc filesystem. Keep the reference output.
+do_export_umoci[depends] += "${@bb.utils.contains('JETSON_STOCK_UMOCI_COMPARE', '1', 'umoci-native:do_populate_sysroot', '', d)}"
+do_export_umoci[cleandirs] = "${WORKDIR}/stock-umoci"
+do_export_umoci[file-checksums] += "${JETSON_STOCK_SCRIPTS}/export-stock-umoci.py:True"
+do_export_umoci() {
+    [ "${JETSON_STOCK_UMOCI_COMPARE}" = "1" ] || return 0
+    python3 "${JETSON_STOCK_SCRIPTS}/export-stock-umoci.py" \
+        "${WORKDIR}/stock-build/image/orin-stock.oci" "${WORKDIR}/stock-umoci/image-umoci.oci" \
+        "${STAGING_SBINDIR_NATIVE}/umoci"
+}
+addtask export_umoci after do_assemble do_prepare_recipe_sysroot before do_deploy
+
 # Avoid creating a second multi-GiB OCI archive in the shared-state cache.
 # Keep the hard-linked task output so redeploying does not require a rebuild.
 SSTATE_SKIP_CREATION = "1"
@@ -76,5 +90,10 @@ do_deploy() {
     cp -al "$image/orin-stock.oci" "$artifact/image.oci"
     python3 "${JETSON_STOCK_OCI_VERIFY}" "$artifact/image.oci" --platform linux/arm64 \
         --expected-digest "$(cat "$artifact/image.digest")" --report "$artifact/image-artifact.json"
+    if [ "${JETSON_STOCK_UMOCI_COMPARE}" = "1" ]; then
+        cp -al "${WORKDIR}/stock-umoci/image-umoci.oci" "$artifact/image-umoci.oci"
+        python3 "${JETSON_STOCK_OCI_VERIFY}" "$artifact/image-umoci.oci" --platform linux/arm64 \
+            --report "$artifact/image-umoci-artifact.json" > "$artifact/image-umoci.digest"
+    fi
 }
 addtask deploy before do_build

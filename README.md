@@ -60,7 +60,14 @@ OpenEmbedded image recipe or rebuild NVIDIA's kernel.
 The build writes the OCI layout, `image.digest`, `image-artifact.json`, and
 verification manifests to
 `build/tmp/deploy/images/jetson-orin-nano-devkit-nvme/jetson-stock-bootc/`.
-The verified BitBake build produced ARM64 manifest digest
+
+To compare the native `umoci` exporter against the same stock build, use
+`kas build kas/orin-nano-stock-umoci.yml`. It retains `image.oci` and adds
+`image-umoci.oci` after checking that the original layer contents match. See the
+[exporter comparison](docs/meta-bootc-build-notes.md#compare-oci-exporters-with-identical-inputs)
+for prerequisites and artifact names.
+
+The verified standard BitBake build produced ARM64 manifest digest
 `sha256:9556bcec79aa7dd456b997c989ab609fb19445a56288fa24c344130f1547c234`.
 All six layers verified. The build retained all 2,038 installed baseline
 package versions, added 22 packages, and matched the direct build's package
