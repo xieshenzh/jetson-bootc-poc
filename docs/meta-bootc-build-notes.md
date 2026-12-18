@@ -194,6 +194,22 @@ mount matched the kernel and DTB content hashes but captured those mode
 and SELinux differences. Keep the archive-streaming exporter until a direct
 source passes metadata parity.
 
+Buildah's `--output type=tar` flattened a stock-derived test build. Its
+archive preserved a fixture's numeric ownership, file mode, symlink and
+hardlink, but omitted the root directory entry, the capability set on the
+fixture, and the SELinux xattr on the stock kernel. Archiving a separate
+fixture from a builder-owned staging directory with GNU tar and passing it
+to `umoci raw add-layer` retained the root mode, ownership, links, and the
+capability and SELinux xattrs. The resulting DiffID matched the input tar's
+SHA-256.
+
+Pass `-` in place of the Podman image tag to
+[`prepare-vendor-rootfs.sh`](../direct-build/prepare-vendor-rootfs.sh) to
+stream the prepared vendor tar before import. A fresh, normalized run with
+the real R39.2.1 archives produced the same SHA-256 as the imported vendor
+layer measured above. This is the NVIDIA base archive; bootc and JetPack
+assembly still need to run before native export.
+
 To make native packaging the default, give the exporter an archive or staged
 root filesystem owned by the assembly step, before loading it into container
 storage. Keep the NVIDIA installer and bootc preparation fixed. Compare file
