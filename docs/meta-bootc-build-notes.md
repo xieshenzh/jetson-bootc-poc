@@ -156,6 +156,30 @@ digest (`sha256:51f327a11c551356d748f7cca12f4e0088679b3325c1acf94ab40823fb946bb9
 This demonstrates reproducibility of that layer after normalization; later
 layers and image metadata still need to be measured independently.
 
+To try normalization during actual stock assembly, add to `build/conf/local.conf`:
+
+```bitbake
+JETSON_STOCK_NORMALIZE_VENDOR = "1"
+```
+
+The vendor tar step uses BitBake's `SOURCE_DATE_EPOCH` as its cutoff. The
+option works with both stock kas profiles and defaults to off. Compare two
+normalized builds with `--compare`; a matching vendor layer is only the
+first check, since the Podman import history and subsequent assembly layers
+can still differ.
+
+Two fresh runs of the real NVIDIA BSP preparation with normalization produced
+the same imported layer DiffID (`sha256:dc14d32df79ce762047bffdcb67164901baabfb928c7d73e010d6b5862f92a05`).
+Both retained the reference vendor package and boot-file manifests. Podman
+still wrote a different image config for each import.
+
+A separate unnormalized comparison held the bootc tools image fixed and
+disabled Buildah's intermediate layers while assembling both stock images.
+The vendor package, final package, and boot-file manifests matched, but neither
+of the two compressed OCI layers was reusable. The candidate needed
+6,292,550,571 new layer bytes. This is the baseline for the normalized builds
+with those same assembly settings.
+
 ### Probe direct export from the prepared filesystem
 
 The rootless Podman image mount exposes the finished filesystem, but a metadata
@@ -169,6 +193,13 @@ A sample OCI layer exported with GNU tar and `umoci` from the read-only
 mount matched the kernel and DTB content hashes but captured those mode
 and SELinux differences. Keep the archive-streaming exporter until a direct
 source passes metadata parity.
+
+To make native packaging the default, give the exporter an archive or staged
+root filesystem owned by the assembly step, before loading it into container
+storage. Keep the NVIDIA installer and bootc preparation fixed. Compare file
+contents, ownership, permissions, links, ACLs, xattrs, and OCI runtime config
+with the current stock output, then verify install, update, and rollback in
+QEMU before changing the default profile.
 
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass

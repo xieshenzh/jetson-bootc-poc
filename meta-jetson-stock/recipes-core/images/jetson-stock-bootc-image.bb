@@ -19,6 +19,7 @@ JETSON_STOCK_BSP = "${JETSON_STOCK_INPUTS}/${L4T_BSP_PREFIX}_Linux_R${L4T_VERSIO
 JETSON_STOCK_SCRIPTS = "${JETSON_STOCK_LAYERDIR}/../direct-build"
 JETSON_STOCK_OCI_VERIFY = "${JETSON_STOCK_LAYERDIR}/../scripts/verify-bootc-oci.py"
 JETSON_STOCK_UMOCI_COMPARE ?= "0"
+JETSON_STOCK_NORMALIZE_VENDOR ?= "0"
 
 # The NVIDIA installer and Ubuntu package operations run on a native ARM64
 # builder. The build scripts verify NVIDIA's published archive hashes and
@@ -52,16 +53,21 @@ do_assemble() {
     export HOME="$builder_home" TMPDIR="$work"
     prep=$(mktemp -d "$work/prep.XXXXXXXX")
     vendor="localhost/jetson-stock-bsp:$(basename "$prep" | tr '[:upper:]' '[:lower:]')"
-    trap 'podman untag "$vendor" 2>/dev/null || true' EXIT
+    trap 'podman untag "$vendor" "$vendor" 2>/dev/null || true' EXIT
+    archive_epoch=""
+    if [ "${JETSON_STOCK_NORMALIZE_VENDOR}" = "1" ]; then
+        archive_epoch="${SOURCE_DATE_EPOCH}"
+        [ -n "$archive_epoch" ] || bbfatal "Vendor archive normalization requires SOURCE_DATE_EPOCH"
+    fi
     if ! bash "${JETSON_STOCK_SCRIPTS}/prepare-vendor-rootfs.sh" \
-        "${JETSON_STOCK_SAMPLE}" "${JETSON_STOCK_BSP}" "$prep" "$vendor"; then
+        "${JETSON_STOCK_SAMPLE}" "${JETSON_STOCK_BSP}" "$prep" "$vendor" "$archive_epoch"; then
         bbfatal "NVIDIA BSP preparation failed; see the task log and $prep/vendor-prep.log"
     fi
 
     export JETSON_BOOTC_REFERENCE="${S}"
     bash "${JETSON_STOCK_SCRIPTS}/build-image.sh" "$work/image" orin-stock "$vendor"
 }
-addtask assemble after do_unpack before do_deploy
+addtask assemble after do_deploy_source_date_epoch before do_deploy
 
 # Repack the checked Podman layout from this build so both exporters see
 # exactly the same NVIDIA and bootc filesystem. Keep the reference output.

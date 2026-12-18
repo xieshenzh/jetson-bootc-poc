@@ -10,6 +10,11 @@ rootfs=$(realpath "${1:?Specify the NVIDIA R39.2.1 sample filesystem archive}")
 bsp=$(realpath "${2:?Specify the NVIDIA R39.2.1 BSP archive}")
 work=$(realpath "${3:?Specify a new build directory}")
 image=${4:?Specify the local Podman tag to import}
+archive_epoch=${5:-}
+if [[ -n $archive_epoch && ! $archive_epoch =~ ^[0-9]+$ ]]; then
+    printf 'The archive timestamp cutoff must be a Unix timestamp in seconds.\n' >&2
+    exit 2
+fi
 
 printf '%s  %s\n' \
     9a991a4f94b09304d10a73c89da7d5feae11c303 "$rootfs" \
@@ -34,11 +39,20 @@ if ! "${installer[@]}" run --rm --privileged --platform linux/arm64 \
         tar --xattrs --xattrs-include="*" --numeric-owner -xpf /input/rootfs.tbz2 -C rootfs
         ./apply_binaries.sh
         chroot rootfs dpkg-query -W nvidia-l4t-core nvidia-l4t-kernel
+        archive_options=()
+        if [[ -n $1 ]]; then
+            export LC_ALL=C
+            # Drop installation-time log and timestamp churn without
+            # changing older vendor mtimes or stripping extended attributes.
+            archive_options=(--sort=name --format=pax --acls
+                --pax-option="exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime"
+                --clamp-mtime --mtime="@$1" --exclude=./var/log/dpkg.log)
+        fi
         # Container runtimes supply these pseudo-filesystems.
         tar --xattrs --xattrs-include="*" --numeric-owner --one-file-system \
             --exclude=./dev --exclude=./proc --exclude=./sys --exclude=./run \
-            -C rootfs -cf - . >&3
-    ' 2>"$work/vendor-prep.log" | podman import --arch arm64 --os linux - "$image"; then
+            "${archive_options[@]}" -C rootfs -cf - . >&3
+    ' bash "$archive_epoch" 2>"$work/vendor-prep.log" | podman import --arch arm64 --os linux - "$image"; then
     tail -n 60 "$work/vendor-prep.log" >&2
     exit 1
 fi
