@@ -239,6 +239,21 @@ export JETSON_STOCK_INPUTS="$HOME/jetson-vendor-inputs-7.2.1"
 KAS_BUILD_DIR="$PWD/build-staged" kas build kas/orin-nano-stock-staged.yml
 ```
 
+With the host `chunkah` executable on `PATH` (for example, Fedora's `chunkah`
+package), the staged profile deploys two verified layouts under
+`jetson-stock-bootc/`: `image.oci` (the two-layer native image) and `chunked.oci`
+(the Chunkah repack of that same native image). The Chunkah task unpacks the
+OCI layout with `umoci-native` and calls the host executable directly. Use
+`image.digest` or `chunked.digest` to validate the corresponding artifact. Set
+`JETSON_STOCK_STAGED_CHUNKAH = "0"` in a local kas override for a native-only
+build.
+
+Chunkah 0.7.1 deliberately filters `security.selinux` and does not emit the
+root directory entry, so the comparison layout does not have full filesystem
+metadata parity with the native layout. A root-owned fixture verified that
+native Chunkah kept a hard link, file ownership, a capability, a POSIX ACL,
+and the OCI runtime config while filtering the fixture's SELinux attribute.
+
 The initial staged profile wrote one compressed layer. The two-layer
 experiment separates `/var`, the empty runtime mount points, and the
 generated bootc initramfs from the rest of the filesystem. The export checks

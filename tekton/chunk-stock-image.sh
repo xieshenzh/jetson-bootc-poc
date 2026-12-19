@@ -15,33 +15,12 @@ export CHUNKAH_CONFIG_STR
 # disposable copy so it can group the Ubuntu and Jetson files without using RPM.
 container=$(podman create "$source_id")
 trap 'podman rm -f "$container" >/dev/null' EXIT
-podman unshare bash -s -- "$container" <<'MOUNT'
+scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../direct-build" && pwd -P)
+podman unshare bash -s -- "$container" "$scripts/tag-stock-components.py" <<'MOUNT'
 set -euo pipefail
 rootfs=$(podman mount "$1")
 trap 'podman unmount "$1" >/dev/null' EXIT
-python3 - "$rootfs" <<'PY'
-import os
-import sys
-from pathlib import Path
-
-rootfs = Path(sys.argv[1])
-for relative_path, component in {
-    "etc": "system-config",
-    "usr": "ubuntu-userspace",
-    "usr/lib/aarch64-linux-gnu": "arm64-libraries",
-    "usr/lib/aarch64-linux-gnu/nvidia": "nvidia-userspace",
-    "usr/lib/firmware": "firmware",
-    "usr/lib/modules": "kernel-modules",
-    "usr/lib/dpkg-db": "dpkg-database",
-    "usr/local": "local-software",
-    "opt": "vendor-software",
-    "boot": "boot-files",
-    "var": "system-state",
-}.items():
-    directory = rootfs / relative_path
-    if directory.is_dir() and not directory.is_symlink():
-        os.setxattr(directory, "user.component", component.encode(), follow_symlinks=False)
-PY
+python3 "$2" "$rootfs"
 MOUNT
 hinted_image=$(podman commit --quiet "$container")
 trap 'podman rm -f "$container" >/dev/null; podman image rm "$hinted_image" >/dev/null' EXIT

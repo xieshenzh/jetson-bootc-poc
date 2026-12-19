@@ -21,6 +21,7 @@ JETSON_STOCK_OCI_VERIFY = "${JETSON_STOCK_LAYERDIR}/../scripts/verify-bootc-oci.
 JETSON_STOCK_UMOCI_COMPARE ?= "0"
 JETSON_STOCK_NORMALIZE_VENDOR ?= "0"
 JETSON_STOCK_STAGED_EXPORT ?= "0"
+JETSON_STOCK_STAGED_CHUNKAH ?= "0"
 
 # The NVIDIA installer and Ubuntu package operations run on a native ARM64
 # builder. The build scripts verify NVIDIA's published archive hashes and
@@ -94,6 +95,21 @@ do_export_umoci() {
 }
 addtask export_umoci after do_assemble do_prepare_recipe_sysroot before do_deploy
 
+# Repack the native image for comparison without replacing the staged layout.
+# BitBake's network isolation uses a user namespace, which prevents sudo
+# from unpacking the filesystem with its real owners and security metadata.
+do_export_chunkah[network] = "1"
+do_export_chunkah[cleandirs] = "${WORKDIR}/stock-chunkah"
+do_export_chunkah[file-checksums] += "${@bb.utils.contains('JETSON_STOCK_STAGED_CHUNKAH', '1', '${JETSON_STOCK_SCRIPTS}/chunk-staged-stock.sh:True ${JETSON_STOCK_SCRIPTS}/tag-stock-components.py:True', '', d)}"
+do_export_chunkah() {
+    [ "${JETSON_STOCK_STAGED_CHUNKAH}" = "1" ] || return 0
+    [ "${JETSON_STOCK_STAGED_EXPORT}" = "1" ] || bbfatal "Chunkah export requires staged assembly"
+    bash "${JETSON_STOCK_SCRIPTS}/chunk-staged-stock.sh" \
+        "${WORKDIR}/stock-build/image/staged/image.oci" "${WORKDIR}/stock-chunkah/chunked.oci" \
+        "${STAGING_SBINDIR_NATIVE}/umoci"
+}
+addtask export_chunkah after do_assemble before do_deploy
+
 # Avoid creating a second multi-GiB OCI archive in the shared-state cache.
 # Keep the hard-linked task output so redeploying does not require a rebuild.
 SSTATE_SKIP_CREATION = "1"
@@ -119,6 +135,11 @@ do_deploy() {
         cp -al "${WORKDIR}/stock-umoci/image-umoci.oci" "$artifact/image-umoci.oci"
         python3 "${JETSON_STOCK_OCI_VERIFY}" "$artifact/image-umoci.oci" --platform linux/arm64 \
             --report "$artifact/image-umoci-artifact.json" > "$artifact/image-umoci.digest"
+    fi
+    if [ "${JETSON_STOCK_STAGED_CHUNKAH}" = "1" ]; then
+        cp -al "${WORKDIR}/stock-chunkah/chunked.oci" "$artifact/chunked.oci"
+        python3 "${JETSON_STOCK_OCI_VERIFY}" "$artifact/chunked.oci" --platform linux/arm64 \
+            --report "$artifact/chunked-artifact.json" > "$artifact/chunked.digest"
     fi
 }
 addtask deploy before do_build

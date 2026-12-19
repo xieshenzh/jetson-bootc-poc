@@ -9,3 +9,5 @@ local_conf_header:
     SKIP_META_VIRT_SANITY_CHECK = "1"
     JETSON_STOCK_UMOCI_COMPARE = "0"
     JETSON_STOCK_STAGED_EXPORT = "1"
+    JETSON_STOCK_STAGED_CHUNKAH = "1"
+    HOSTTOOLS += "${@bb.utils.contains('JETSON_STOCK_STAGED_CHUNKAH', '1', 'chunkah', '', d)}"
