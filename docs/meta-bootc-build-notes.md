@@ -394,6 +394,18 @@ one successful layer response of **6,043,873,364 bytes** for the changed
 base blob. Bootc reused the generated-state blob. This measures compressed
 layer response bytes and excludes the config and manifest responses.
 
+The Chunkah layouts built from the same native pair also passed unattended
+ARM64 QEMU install, upgrade, and rollback with persistent `/var`:
+
+- A: `sha256:916596019045f4dfb804e782fdda3463506361787b3bd4c8a8fc0fcc95d9e0d0`
+- B: `sha256:2b7eafb940263946c2bc6fb2bd9fab49008fef6a7ad2e3b34a23883dd9103262`
+
+SSH was ready after 90, 130, and 78 seconds. Both layouts had 190,696
+effective paths and identical runtime configuration; only the selected
+file's content hash changed. Bootc reused 11 of 12 layers. The registry
+served **1,086,034,110 compressed layer bytes**, 82.03% less than the
+two-layer native layout for this change.
+
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
 [oci-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-oci-image.bbclass
