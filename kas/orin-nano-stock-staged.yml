@@ -10,4 +10,3 @@ local_conf_header:
     JETSON_STOCK_UMOCI_COMPARE = "0"
     JETSON_STOCK_STAGED_EXPORT = "1"
     JETSON_STOCK_STAGED_CHUNKAH = "1"
-    HOSTTOOLS += "${@bb.utils.contains('JETSON_STOCK_STAGED_CHUNKAH', '1', 'chunkah', '', d)}"
