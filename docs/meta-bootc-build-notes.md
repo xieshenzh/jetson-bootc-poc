@@ -269,8 +269,20 @@ observed upgrade transfer.
 The first staged image installed in QEMU but failed during the initramfs
 handoff because the OCI archive omitted `/dev`, `/proc`, `/sys`, and
 `/run`. The staged archive now retains these directories and excludes their
-contents. A GNU tar fixture verified that distinction; the QEMU retest uses
-a freshly assembled OCI image.
+contents. To isolate the fix, a diagnostic image added just those four empty
+directories as a second layer while keeping the original rootfs blob intact.
+ARM64 QEMU booted the exact diagnostic digest
+`sha256:142cb837e9084da6e844eea7441492ecc1099f1c0c60a6c64617f044fbfabd55`,
+reached SSH in 115 seconds, and passed the JetPack library and offline container
+checks.
+
+A fresh standalone staged export from the fixed script produced
+`sha256:40b36937477ae15c355a5ebd46649efcfd9fe799488b3398eb15f07fe44c0e1e`.
+Its archive retained the four empty mount points. Its package and boot-file
+manifests, OCI runtime configuration, and stock kernel extended attributes
+matched the Podman reference. Compared with the first standalone staged
+archive, none of the 190,693 shared paths changed modification time; the
+generated bootc initramfs was the only shared file that changed size.
 
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
