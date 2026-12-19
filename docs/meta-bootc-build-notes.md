@@ -376,6 +376,24 @@ Running Fedora's host Chunkah 0.7.1 on that exact same full `image.oci`
 produced the same verified `chunked.oci` manifest digest as the pinned
 container, confirming identical config and layer blobs for this input.
 
+For the controlled payload upgrade, the test changed one byte in
+`/usr/share/doc/base-files/copyright` and kept the generated-state layer
+unchanged. The effective inventory matched at all 190,697 paths except for
+that file's content hash. The test variant recompressed the edited base
+tar stream with Python gzip level 6; the original base used `umoci-native`'s
+gzip writer, so the measured bytes apply to this particular compressed variant.
+
+The native pair passed unattended ARM64 QEMU install, upgrade, and rollback
+at these exact digests, with `/var` persisting through both reboots:
+
+- A: `sha256:fde6686ec258dbc7c09a74842b0a8c894b07a92439ca753454ee3930ea567400`
+- B: `sha256:5608e272e5035030af6b4b56da9d398dcae317366b1a75de3319a2df53f23206`
+
+SSH was ready after 102, 134, and 88 seconds. The registry access log recorded
+one successful layer response of **6,043,873,364 bytes** for the changed
+base blob. Bootc reused the generated-state blob. This measures compressed
+layer response bytes and excludes the config and manifest responses.
+
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
 [oci-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-oci-image.bbclass
