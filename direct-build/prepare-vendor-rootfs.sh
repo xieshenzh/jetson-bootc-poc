@@ -51,12 +51,8 @@ if ! "${installer[@]}" run --rm --privileged --platform linux/arm64 \
         tar --xattrs --xattrs-include="*" --numeric-owner -xpf /input/rootfs.tbz2 -C rootfs
         ./apply_binaries.sh
         chroot rootfs dpkg-query -W nvidia-l4t-core nvidia-l4t-kernel
-        pseudo_options=(--exclude=./dev --exclude=./proc --exclude=./sys --exclude=./run)
         if [[ -d /stage-inputs ]]; then
             bash /stage-inputs/stage-rootfs.sh "$PWD/rootfs"
-            # The installed bootc tree needs these mount points for switch_root.
-            pseudo_options=("--exclude=./dev/*" "--exclude=./proc/*"
-                "--exclude=./sys/*" "--exclude=./run/*")
         fi
         archive_options=()
         if [[ -n $1 ]]; then
@@ -67,9 +63,32 @@ if ! "${installer[@]}" run --rm --privileged --platform linux/arm64 \
                 --pax-option="exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime"
                 --clamp-mtime --mtime="@$1" --exclude=./var/log/dpkg.log)
         fi
-        # Runtime-specific files under pseudo-filesystems are never archived.
-        tar --xattrs --xattrs-include="*" --numeric-owner --one-file-system \
-            "${pseudo_options[@]}" "${archive_options[@]}" -C rootfs -cf - . >&3
+        cd rootfs
+        tar_options=(--xattrs --xattrs-include="*" --numeric-owner --one-file-system
+            "${archive_options[@]}")
+        pseudo_options=(--exclude=./dev --exclude=./proc --exclude=./sys --exclude=./run)
+        if [[ -d /stage-inputs ]]; then
+            # Keep hard links within one layer, including links whose targets
+            # would otherwise be written by the second tar invocation.
+            find . -xdev \( -path ./dev -o -path ./proc -o -path ./sys -o -path ./run \) -prune -o \
+                ! -type d -links +1 -printf "%D:%i\t%p\0" |
+                awk '\''BEGIN { RS = "\0"; FS = "\t" }
+                    { path = substr($0, length($1) + 2) }
+                    path ~ /^\.\/(var\/|usr\/lib\/modules\/[^/]+\/initramfs\.img$)/ { generated[$1] = 1; next }
+                    { base[$1] = path }
+                    END { for (inode in generated) if (inode in base) {
+                        print "Hard link crosses the staged layer boundary: " base[inode] > "/dev/stderr"
+                        failed = 1
+                    }; exit failed }'\''
+            # Retain the empty mount points for switch_root. Put generated
+            # state and the bootc initramfs in a separate, updateable layer.
+            tar "${tar_options[@]}" --exclude="./dev/*" --exclude="./proc/*" \
+                --exclude="./sys/*" --exclude="./run/*" -cf - \
+                ./dev ./proc ./run ./sys ./usr/lib/modules/*/initramfs.img ./var |
+                gzip -n > /stage-results/generated.tar.gz
+            tar_options+=(--exclude=./var "--exclude=./usr/lib/modules/*/initramfs.img")
+        fi
+        tar "${tar_options[@]}" "${pseudo_options[@]}" -cf - . >&3
     ' bash "$archive_epoch" 2>"$work/vendor-prep.log" | {
         if [[ $image == - ]]; then
             cat

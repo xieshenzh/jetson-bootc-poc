@@ -239,8 +239,10 @@ export JETSON_STOCK_INPUTS="$HOME/jetson-vendor-inputs-7.2.1"
 KAS_BUILD_DIR="$PWD/build-staged" kas build kas/orin-nano-stock-staged.yml
 ```
 
-The staged profile currently writes one compressed layer. Measure its
-upgrade transfer separately before evaluating it as a default.
+The initial staged profile wrote one compressed layer. The two-layer
+experiment separates `/var`, the empty runtime mount points, and the
+generated bootc initramfs from the rest of the filesystem. The export checks
+for hard links crossing that boundary before it writes either layer.
 
 The first standalone ARM64 staging trial produced a verified native layout
 with one 6,331,136,915-byte layer and the same OCI runtime configuration as
@@ -283,6 +285,42 @@ manifests, OCI runtime configuration, and stock kernel extended attributes
 matched the Podman reference. Compared with the first standalone staged
 archive, none of the 190,693 shared paths changed modification time; the
 generated bootc initramfs was the only shared file that changed size.
+
+All observed entry differences between the standalone archives fell under
+the generated-state paths. The corrected archive had no hard links crossing
+the proposed boundary, and recompressing its generated-state entries occupied
+109,224,578 bytes (5,497 entries). This estimates one component's size; it
+does not measure layer reuse or an upgrade on independently layered builds.
+
+The two corrected single-layer builds matched at the runtime-config and
+package-manifest level. Their effective filesystem inventories differed only
+in six file hashes: the generated bootc initramfs, the APT and ldconfig
+caches, and three APT or alternatives logs. All six paths belong to the
+proposed generated-state layer. The single-layer OCI comparison required
+6,331,448,316 new bytes for the standalone build.
+
+The corrected single-layer pair passed unattended ARM64 QEMU install,
+upgrade, and rollback at the expected digests:
+
+- A (BitBake): `sha256:b6e20de82417aa18ecb9fb10944aa318a4ff0b6c13d0bf44a07b1483552f3012`
+- B (standalone): `sha256:40b36937477ae15c355a5ebd46649efcfd9fe799488b3398eb15f07fe44c0e1e`
+
+SSH was ready after 123 seconds on install, 168 on upgrade, and 98 on
+rollback. The JetPack library and offline container checks passed on A, and
+the `/var` marker survived both reboots. During `bootc upgrade`, the local
+registry sent exactly 6,331,448,316 bytes in the layer response to the guest;
+bootc reported zero reusable layers. That is about 54 times the 117,704,545
+layer bytes in the earlier Chunkah lifecycle experiment.
+
+Two independent ARM64 builds of the two-layer exporter reused the exact
+compressed base blob (6,219,776,346 bytes). The second layout required
+111,707,626 bytes for the generated-state blob. Both builds matched the
+vendor package, final package, and NVIDIA boot-file manifests. They used the
+same pinned bootc tools and an archive of the pinned TensorRT package verified
+against NVIDIA's signed APT metadata. The resulting OCI manifest digests were
+`sha256:4620e01161305883f15e1e85611fd5bbe38ca5ac8e240ad2f534834424b9d607`
+and `sha256:fde6686ec258dbc7c09a74842b0a8c894b07a92439ca753454ee3930ea567400`.
+The byte count is an OCI blob comparison for the same-input rebuild case.
 
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass

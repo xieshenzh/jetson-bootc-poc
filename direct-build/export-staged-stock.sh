@@ -31,6 +31,9 @@ image="$layout:7.2.1"
 "$umoci" new --image "$image"
 bash "$scripts/prepare-vendor-rootfs.sh" "$1" "$2" "$output" - "$epoch" "$inputs" |
     "$umoci" raw add-layer --image "$image" --compress=gzip --history.created "$created" /dev/stdin
+gzip -dc -- "$output/generated.tar.gz" |
+    "$umoci" raw add-layer --image "$image" --compress=gzip --history.created "$created" /dev/stdin
+rm -- "$output/generated.tar.gz"
 awk -f "$scripts/verify-stock-packages.awk" "$output/packages.tsv" "$output/vendor-packages.tsv"
 "$umoci" config --image "$image" --no-history --created "$created" --os linux --architecture arm64 \
     --config.env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
