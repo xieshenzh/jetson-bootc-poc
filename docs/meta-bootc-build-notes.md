@@ -353,6 +353,20 @@ above differed. A payload change in the base layer would invalidate its
 entire blob, so this result does not establish bandwidth for BSP or JetPack
 updates. Physical Orin validation is still pending.
 
+The staged kas build with the pinned, read-only Chunkah container deployed
+both layouts successfully:
+
+| Layout | Layers | Compressed layer bytes | OCI manifest digest |
+| --- | ---: | ---: | --- |
+| `image.oci` | 2 | 6,331,483,883 | `sha256:947740a25639cffede7dc70f64e298157e05611c597920e6db29c19795427c76` |
+| `chunked.oci` | 12 | 6,145,345,832 | `sha256:f1a8c47c1eb256a3718c41995eb06116f0bef3516ef039a6ead18d62094ba20e` |
+
+The native artifact's vendor package, final package, and boot-file manifests
+matched the QEMU-validated standalone build. Its base blob also matched that
+build; only the generated-state layer changed. These are build and artifact
+checks for the kas outputs; the QEMU lifecycle results above are for the
+earlier digests.
+
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
 [oci-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-oci-image.bbclass
