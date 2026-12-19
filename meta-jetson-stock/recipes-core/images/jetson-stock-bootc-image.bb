@@ -20,11 +20,13 @@ JETSON_STOCK_SCRIPTS = "${JETSON_STOCK_LAYERDIR}/../direct-build"
 JETSON_STOCK_OCI_VERIFY = "${JETSON_STOCK_LAYERDIR}/../scripts/verify-bootc-oci.py"
 JETSON_STOCK_UMOCI_COMPARE ?= "0"
 JETSON_STOCK_NORMALIZE_VENDOR ?= "0"
+JETSON_STOCK_STAGED_EXPORT ?= "0"
 
 # The NVIDIA installer and Ubuntu package operations run on a native ARM64
 # builder. The build scripts verify NVIDIA's published archive hashes and
 # compare package versions and boot payloads before exporting the OCI layout.
 do_assemble[network] = "1"
+do_assemble[depends] += "${@bb.utils.contains('JETSON_STOCK_STAGED_EXPORT', '1', 'umoci-native:do_populate_sysroot', '', d)}"
 do_assemble[vardeps] += "CHUNKED_BOOTC_BUILD_TOOLS_ID"
 do_assemble[cleandirs] = "${WORKDIR}/stock-build"
 do_assemble[file-checksums] += " \
@@ -32,10 +34,13 @@ do_assemble[file-checksums] += " \
     ${JETSON_STOCK_SCRIPTS}/prepare-vendor-rootfs.sh:True \
     ${JETSON_STOCK_SCRIPTS}/build-image.sh:True \
     ${JETSON_STOCK_SCRIPTS}/orin-stock.Containerfile:True \
+    ${JETSON_STOCK_SCRIPTS}/orin-stock-prepare.sh:True \
+    ${JETSON_STOCK_SCRIPTS}/verify-stock-packages.awk:True \
     ${JETSON_STOCK_SCRIPTS}/orin-stock-tools.patch:True \
     ${JETSON_STOCK_SCRIPTS}/orin-stock-initramfs/hook:True \
     ${JETSON_STOCK_SCRIPTS}/orin-stock-initramfs/prepare-root:True \
 "
+do_assemble[file-checksums] += "${@bb.utils.contains('JETSON_STOCK_STAGED_EXPORT', '1', '${JETSON_STOCK_SCRIPTS}/export-staged-stock.sh:True ${JETSON_STOCK_SCRIPTS}/stage-stock-rootfs.sh:True ${JETSON_STOCK_OCI_VERIFY}:True', '', d)}"
 
 deltask do_populate_sysroot
 
@@ -51,6 +56,14 @@ do_assemble() {
     [ -n "$builder_home" ] || bbfatal "Cannot determine the Podman builder account's home directory"
     work="${WORKDIR}/stock-build"
     export HOME="$builder_home" TMPDIR="$work"
+    export JETSON_BOOTC_REFERENCE="${S}"
+    if [ "${JETSON_STOCK_STAGED_EXPORT}" = "1" ]; then
+        [ "${JETSON_STOCK_UMOCI_COMPARE}" != "1" ] || bbfatal "Staged export and Podman comparison are separate build profiles"
+        bash "${JETSON_STOCK_SCRIPTS}/build-image.sh" "$work/image" orin-stock-staged \
+            "${JETSON_STOCK_SAMPLE}" "${JETSON_STOCK_BSP}" \
+            "${STAGING_SBINDIR_NATIVE}/umoci" "${SOURCE_DATE_EPOCH}"
+        return
+    fi
     prep=$(mktemp -d "$work/prep.XXXXXXXX")
     vendor="localhost/jetson-stock-bsp:$(basename "$prep" | tr '[:upper:]' '[:lower:]')"
     trap 'podman untag "$vendor" "$vendor" 2>/dev/null || true' EXIT
@@ -64,10 +77,9 @@ do_assemble() {
         bbfatal "NVIDIA BSP preparation failed; see the task log and $prep/vendor-prep.log"
     fi
 
-    export JETSON_BOOTC_REFERENCE="${S}"
     bash "${JETSON_STOCK_SCRIPTS}/build-image.sh" "$work/image" orin-stock "$vendor"
 }
-addtask assemble after do_deploy_source_date_epoch before do_deploy
+addtask assemble after do_deploy_source_date_epoch do_prepare_recipe_sysroot before do_deploy
 
 # Repack the checked Podman layout from this build so both exporters see
 # exactly the same NVIDIA and bootc filesystem. Keep the reference output.
@@ -90,10 +102,17 @@ RM_WORK_EXCLUDE += "${PN}"
 do_deploy[file-checksums] += "${JETSON_STOCK_OCI_VERIFY}:True"
 do_deploy() {
     image="${WORKDIR}/stock-build/image"
+    layout="$image/orin-stock.oci"
+    if [ "${JETSON_STOCK_STAGED_EXPORT}" = "1" ]; then
+        image="$image/staged"
+        layout="$image/image.oci"
+    fi
     artifact="${DEPLOYDIR}/jetson-stock-bootc"
     install -d "$artifact"
-    ln "$image/image.digest" "$image/"*.tsv "$image/"*.sha256 "$image/dpkg-audit.log" "$artifact/"
-    cp -al "$image/orin-stock.oci" "$artifact/image.oci"
+    # Staged reports are written by the rootful installer. Copy the small
+    # files; protected hard links only allow linking the builder-owned layout.
+    install -m644 "$image/image.digest" "$image/"*.tsv "$image/"*.sha256 "$image/dpkg-audit.log" "$artifact/"
+    cp -al "$layout" "$artifact/image.oci"
     python3 "${JETSON_STOCK_OCI_VERIFY}" "$artifact/image.oci" --platform linux/arm64 \
         --expected-digest "$(cat "$artifact/image.digest")" --report "$artifact/image-artifact.json"
     if [ "${JETSON_STOCK_UMOCI_COMPARE}" = "1" ]; then

@@ -227,6 +227,51 @@ contents, ownership, permissions, links, ACLs, xattrs, and OCI runtime config
 with the current stock output, then verify install, update, and rollback in
 QEMU before changing the default profile.
 
+The experimental staged profile builds the same bootc tools, runs stock
+JetPack installation and bootc preparation in the NVIDIA installer's staged
+rootfs, and streams that completed tree into `umoci-native`. It does not
+commit the finished filesystem to Podman. Its verified layout uses the
+standard `jetson-stock-bootc/image.oci` deploy path. Build it in a separate
+kas build directory for comparison with the default profile:
+
+```sh
+export JETSON_STOCK_INPUTS="$HOME/jetson-vendor-inputs-7.2.1"
+KAS_BUILD_DIR="$PWD/build-staged" kas build kas/orin-nano-stock-staged.yml
+```
+
+The staged profile currently writes one compressed layer. Measure its
+upgrade transfer separately before evaluating it as a default.
+
+The first standalone ARM64 staging trial produced a verified native layout
+with one 6,331,136,915-byte layer and the same OCI runtime configuration as
+the Podman reference. The root directory mode and the stock kernel content
+and SELinux xattr matched. No stock boot, module, or firmware path was
+missing. The generated bootc initramfs was the only changed file by content
+in those trees. On 13,305 shared paths, the staged export included an
+installer SELinux label that the Podman reference omitted. Other archived
+extended attributes and ACLs matched on the shared paths in this comparison.
+Unpacking the two generated initramfs files narrowed the content changes to
+four fontconfig cache files and a `libpod` symlink present only in the Podman
+reference. All other file contents and symlink targets in the unpacked
+initramfs inventories matched.
+
+The BitBake staged build also assembled and deployed a verified native
+layout. Its vendor package, final package, and boot-file manifests matched
+the Podman reference. Compared with the standalone native build, it shared
+no compressed layer blobs and needed 6,331,139,958 new layer bytes. The
+single-layer staged layout therefore gives up layer reuse when even a small
+part of the filesystem changes. The two staged archives had the same
+190,693 paths and matching ownership, modes, links, and security metadata.
+Only six file hashes differed: the generated bootc initramfs, two caches,
+and three APT or alternatives logs. This is a blob comparison, not an
+observed upgrade transfer.
+
+The first staged image installed in QEMU but failed during the initramfs
+handoff because the OCI archive omitted `/dev`, `/proc`, `/sys`, and
+`/run`. The staged archive now retains these directories and excludes their
+contents. A GNU tar fixture verified that distinction; the QEMU retest uses
+a freshly assembled OCI image.
+
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
 [oci-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-oci-image.bbclass

@@ -1,0 +1,11 @@
+header:
+  version: 16
+  includes:
+    - kas/orin-nano-stock-umoci.yml
+
+local_conf_header:
+  jetson_stock_umoci: |
+    # Use the same native tool layer pins as the comparison profile.
+    SKIP_META_VIRT_SANITY_CHECK = "1"
+    JETSON_STOCK_UMOCI_COMPARE = "0"
+    JETSON_STOCK_STAGED_EXPORT = "1"

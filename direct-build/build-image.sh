@@ -7,7 +7,7 @@ if [[ $(uname -s) != Linux || $(uname -m) != aarch64 ]]; then
 fi
 
 recipe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-output=${1:?Usage: bash direct-build/build-image.sh NEW_OUTPUT_DIRECTORY [orin|orin-vendor LOCAL_BASE_IMAGE|orin-stock LOCAL_BASE_IMAGE|vm SSH_PUBLIC_KEY VERSION]}
+output=${1:?Usage: bash direct-build/build-image.sh NEW_OUTPUT_DIRECTORY [orin|orin-vendor LOCAL_BASE_IMAGE|orin-stock LOCAL_BASE_IMAGE|orin-stock-staged ROOTFS BSP UMOCI EPOCH|vm SSH_PUBLIC_KEY VERSION]}
 target=${2:-orin}
 version=7.2.1
 build_contexts=()
@@ -17,6 +17,13 @@ case "$target" in
         vendor_base=${3:?Specify the local image from prepare-vendor-rootfs.sh}
         podman image exists "$vendor_base"
         build_contexts+=(--build-context "vendor-rootfs=container-image://$vendor_base")
+        ;;
+    orin-stock-staged)
+        staged_rootfs=${3:?Specify the official NVIDIA rootfs archive}
+        staged_bsp=${4:?Specify the official NVIDIA BSP archive}
+        staged_umoci=${5:?Specify the path to native umoci}
+        staged_epoch=${6:?Specify the source date epoch}
+        command -v "$staged_umoci" >/dev/null
         ;;
     vm)
         ssh_public_key=$(realpath "${3:?Specify an SSH public key for the VM}")
@@ -43,14 +50,18 @@ else
     git -C "$output/reference" fetch --depth=1 https://github.com/yeetypete/bootc-jetson.git "$revision"
     git -C "$output/reference" checkout --detach FETCH_HEAD
 fi
-if [[ $target == orin-stock ]]; then
-    if ! podman run --rm "$vendor_base" sh -ec 'test ! -e /var/lib/containers/storage && test ! -e /run/containers/storage'; then
+if [[ $target == orin-stock || $target == orin-stock-staged ]]; then
+    if [[ $target == orin-stock ]] && ! podman run --rm "$vendor_base" sh -ec 'test ! -e /var/lib/containers/storage && test ! -e /run/containers/storage'; then
         echo 'The stock build requires a vendor base without initialized container storage.' >&2
         exit 1
     fi
     git -C "$output/reference" apply --recount "$recipe_dir/orin-stock-tools.patch"
     podman build --platform linux/arm64 --target bootc-builder \
         --iidfile "$output/tools.iid" "$output/reference/orin"
+    if [[ $target == orin-stock-staged ]]; then
+        exec bash "$recipe_dir/export-staged-stock.sh" "$staged_rootfs" "$staged_bsp" \
+            "$output/staged" "$(<"$output/tools.iid")" "$staged_umoci" "$staged_epoch"
+    fi
     podman build --platform linux/arm64 "${build_contexts[@]}" \
         --build-context "bootc-tools=container-image://$(<"$output/tools.iid")" \
         --iidfile "$output/image.iid" --tag "$image" -f "$recipe_dir/orin-stock.Containerfile" "$recipe_dir"
@@ -59,29 +70,14 @@ if [[ $target == orin-stock ]]; then
     podman run --rm "$image" bootc container lint
     podman run --rm "$image" dpkg --audit > "$output/dpkg-audit.log"
     test ! -s "$output/dpkg-audit.log"
-    podman run --rm "$image" dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' > "$output/packages.tsv"
-    podman run --rm "$vendor_base" dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' > "$output/vendor-packages.tsv"
-    awk -F '\t' 'NR == FNR { if ($3 == "installed") installed[$1] = $2; next }
-        $3 == "installed" && installed[$1] != $2 {
-            change = $1 ": " $2 " -> " ($1 in installed ? installed[$1] : "not installed")
-            # Podman dependencies pull in the Noble shadow security update.
-            if (($1 == "login" || $1 == "passwd") &&
-                $2 == "1:4.13+dfsg1-4ubuntu3.2" && installed[$1] == "1:4.13+dfsg1-4ubuntu3.4") {
-                print "Allowed stock package security update: " change
-                next
-            }
-            print "Stock package changed: " change > "/dev/stderr"
-            failed = 1
-        }
-        END { exit failed }' "$output/packages.tsv" "$output/vendor-packages.tsv"
-    stock_boot_files='
-        find /boot /usr/lib/modules /usr/lib/firmware -type f \
-            ! -path "/usr/lib/modules/*/vmlinuz" ! -path "/usr/lib/modules/*/initramfs.img" -print0 |
-            LC_ALL=C sort -z | xargs -0 sha256sum
-        find /boot /usr/lib/modules /usr/lib/firmware -type l -printf "%p -> %l\n" | LC_ALL=C sort
-    '
-    podman run --rm "$vendor_base" bash -euo pipefail -c "$stock_boot_files" > "$output/vendor-boot-files.sha256"
-    podman run --rm "$image" bash -euo pipefail -c "$stock_boot_files" > "$output/boot-files.sha256"
+    stock_step() {
+        podman run --rm -i "$1" bash -s -- "$2" < "$recipe_dir/orin-stock-prepare.sh"
+    }
+    stock_step "$image" packages > "$output/packages.tsv"
+    stock_step "$vendor_base" packages > "$output/vendor-packages.tsv"
+    awk -f "$recipe_dir/verify-stock-packages.awk" "$output/packages.tsv" "$output/vendor-packages.tsv"
+    stock_step "$vendor_base" boot-files > "$output/vendor-boot-files.sha256"
+    stock_step "$image" boot-files > "$output/boot-files.sha256"
     cmp "$output/vendor-boot-files.sha256" "$output/boot-files.sha256"
     podman run --rm "$image" sh -ec 'set -- /usr/lib/modules/*; test "$#" -eq 1; cmp /boot/Image "$1/vmlinuz"'
     podman push --digestfile "$output/image.digest" "$image" "oci:$output/$target.oci:$version"

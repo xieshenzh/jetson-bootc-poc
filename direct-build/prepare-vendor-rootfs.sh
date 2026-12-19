@@ -11,6 +11,7 @@ bsp=$(realpath "${2:?Specify the NVIDIA R39.2.1 BSP archive}")
 work=$(realpath "${3:?Specify a new build directory}")
 image=${4:?Specify the local Podman tag to import or - to stream the prepared rootfs tar}
 archive_epoch=${5:-}
+stage_inputs=${6:-}
 if [[ -n $archive_epoch && ! $archive_epoch =~ ^[0-9]+$ ]]; then
     printf 'The archive timestamp cutoff must be a Unix timestamp in seconds.\n' >&2
     exit 2
@@ -25,9 +26,19 @@ printf '%s  %s\n' \
 # imported into the calling user's image store.
 installer=(podman)
 if (( EUID != 0 )); then installer=(sudo -n podman); fi
+stage_mount=()
+if [[ -n $stage_inputs ]]; then
+    if [[ $image != - ]]; then
+        printf 'Staged assembly requires archive streaming.\n' >&2
+        exit 2
+    fi
+    stage_mount=(--volume "$(realpath "$stage_inputs"):/stage-inputs:ro"
+        --volume "$work:/stage-results:rw")
+fi
 if ! "${installer[@]}" run --rm --privileged --platform linux/arm64 \
     --volume "$rootfs:/input/rootfs.tbz2:ro" \
     --volume "$bsp:/input/bsp.tbz2:ro" \
+    "${stage_mount[@]}" \
     docker.io/library/ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 \
     bash -euo pipefail -c '
         exec 3>&1 >&2
@@ -40,6 +51,13 @@ if ! "${installer[@]}" run --rm --privileged --platform linux/arm64 \
         tar --xattrs --xattrs-include="*" --numeric-owner -xpf /input/rootfs.tbz2 -C rootfs
         ./apply_binaries.sh
         chroot rootfs dpkg-query -W nvidia-l4t-core nvidia-l4t-kernel
+        pseudo_options=(--exclude=./dev --exclude=./proc --exclude=./sys --exclude=./run)
+        if [[ -d /stage-inputs ]]; then
+            bash /stage-inputs/stage-rootfs.sh "$PWD/rootfs"
+            # The installed bootc tree needs these mount points for switch_root.
+            pseudo_options=("--exclude=./dev/*" "--exclude=./proc/*"
+                "--exclude=./sys/*" "--exclude=./run/*")
+        fi
         archive_options=()
         if [[ -n $1 ]]; then
             export LC_ALL=C
@@ -49,10 +67,9 @@ if ! "${installer[@]}" run --rm --privileged --platform linux/arm64 \
                 --pax-option="exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime"
                 --clamp-mtime --mtime="@$1" --exclude=./var/log/dpkg.log)
         fi
-        # Container runtimes supply these pseudo-filesystems.
+        # Runtime-specific files under pseudo-filesystems are never archived.
         tar --xattrs --xattrs-include="*" --numeric-owner --one-file-system \
-            --exclude=./dev --exclude=./proc --exclude=./sys --exclude=./run \
-            "${archive_options[@]}" -C rootfs -cf - . >&3
+            "${pseudo_options[@]}" "${archive_options[@]}" -C rootfs -cf - . >&3
     ' bash "$archive_epoch" 2>"$work/vendor-prep.log" | {
         if [[ $image == - ]]; then
             cat
