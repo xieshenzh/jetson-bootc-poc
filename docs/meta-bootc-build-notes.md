@@ -322,6 +322,21 @@ against NVIDIA's signed APT metadata. The resulting OCI manifest digests were
 and `sha256:fde6686ec258dbc7c09a74842b0a8c894b07a92439ca753454ee3930ea567400`.
 The byte count is an OCI blob comparison for the same-input rebuild case.
 
+The two-layer pair also passed unattended ARM64 QEMU install, upgrade, and
+rollback at those exact digests. SSH was ready after 114, 170, and 100 seconds
+respectively. The JetPack library and offline container checks passed on A,
+and the `/var` marker survived both reboots. During `bootc upgrade`, the
+registry sent exactly 111,707,626 bytes for one layer, and bootc reused the
+base layer. This was 98.24% less layer traffic than the single-layer native
+run and 5.09% less than the earlier Chunkah run for this rebuild case.
+
+The layered and single-layer standalone images had the same OCI runtime
+configuration and the same 190,697 paths, including modes, owners, links,
+extended attributes, and ACLs. Only the six generated-file hashes listed
+above differed. A payload change in the base layer would invalidate its
+entire blob, so this result does not establish bandwidth for BSP or JetPack
+updates. Physical Orin validation is still pending.
+
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
 [oci-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-oci-image.bbclass
