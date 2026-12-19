@@ -367,6 +367,15 @@ build; only the generated-state layer changed. These are build and artifact
 checks for the kas outputs; the QEMU lifecycle results above are for the
 earlier digests.
 
+The two kas layouts had the same OCI runtime config. Comparing their
+effective filesystems, all 190,696 shared paths matched in contents,
+ownership, permission bits, links, ACLs, and other xattrs after accounting
+for the 190,684 SELinux labels that Chunkah filtered and the 11 component
+hints it added. Chunkah also omitted the root directory entry.
+Running Fedora's host Chunkah 0.7.1 on that exact same full `image.oci`
+produced the same verified `chunked.oci` manifest digest as the pinned
+container, confirming identical config and layer blobs for this input.
+
 [meta-bootc]: https://github.com/oerosproject/meta-bootc/tree/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360
 [rootfs-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-image.bbclass
 [oci-class]: https://github.com/oerosproject/meta-bootc/blob/0b2c8ec12fb3f65fbe87fe1c9ea28533c0ae0360/meta-bootc/classes-recipe/bootc-oci-image.bbclass
